@@ -1,0 +1,73 @@
+# Colab A100 full GRPO training configuration for Qwen3-4B-Instruct-2507
+# Run only after configs/colab_pilot.yaml confirms healthy VRAM headroom and rising rewards.
+
+model_name: "Qwen/Qwen3-4B-Instruct-2507"
+trust_remote_code: false
+
+model_init_kwargs:
+  dtype: "bfloat16"
+
+lora:
+  r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  bias: "none"
+  task_type: "CAUSAL_LM"
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+
+data:
+  use_synthetic_smoke_data: false
+  max_prompt_tokens: 1024
+  dataset_split: "train"
+  sql_timeout_seconds: 2.0
+  db_dir: "spider_data/database"
+  spider_json_path: "spider_data/train_spider.json"
+  tables_json_path: "spider_data/tables.json"
+
+training:
+  output_dir: "outputs/colab_a100"
+  use_cpu: false
+  bf16: true
+  fp16: false
+  gradient_checkpointing: true
+  use_vllm: true
+  vllm_mode: "colocate"
+  vllm_gpu_memory_utilization: 0.3
+  vllm_max_model_length: 1536  # max_prompt_tokens (1024) + max_completion_length (512)
+  vllm_enable_sleep_mode: false
+  max_steps: 400
+  # Set max_steps: -1 and uncomment num_train_epochs: 1 to train for a full Spider epoch instead:
+  num_train_epochs: 1
+  # A100 40 GB VRAM guard: if OOM occurs during the full run, drop per_device_train_batch_size to 4
+  # and raise gradient_accumulation_steps to 4 (4 * 4 = 16, keeping divisibility with num_generations=8).
+  per_device_train_batch_size: 8
+  gradient_accumulation_steps: 2
+  num_generations: 8
+  max_completion_length: 512
+  learning_rate: 5.0e-6
+  warmup_steps: 20
+  weight_decay: 0.01
+  lr_scheduler_type: "cosine"
+  beta: 0.04
+  temperature: 0.9
+  top_p: 0.95
+  top_k: 50
+  logging_steps: 5
+  save_strategy: "steps"
+  save_steps: 50
+  save_total_limit: 3
+  push_to_hub: true
+  hub_model_id: "Seb567YU/sql-r1-qwen3-4b-lora"
+  hub_strategy: "checkpoint"
+  hub_private_repo: true
+  report_to: "wandb"
+  resume_from_checkpoint: "last-checkpoint"
+  remove_unused_columns: false
+  seed: 42

@@ -1,0 +1,404 @@
+"""Phase 3 unit tests for Colab YAML configs, Hub checkpoint resume, `eval_bench.py`, and `run_colab.ipynb`."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import copy
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from src.eval_bench import (
+    DEFAULT_TEMPERATURE,
+    DEFAULT_TOP_K,
+    DEFAULT_TOP_P,
+    evaluate_examples,
+    load_eval_examples,
+    parse_args as parse_eval_args,
+    run_benchmark,
+)
+from src.train_grpo import (
+    build_lora_config,
+    load_training_config,
+    resolve_effective_training_kwargs,
+    resolve_resume_checkpoint,
+    validate_batch_divisibility,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PILOT_CONFIG_PATH = REPO_ROOT / "configs" / "colab_pilot.yaml"
+FULL_CONFIG_PATH = REPO_ROOT / "configs" / "colab_a100.yaml"
+NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "run_colab.ipynb"
+
+
+@pytest.fixture()
+def spider_eval_env(tmp_path: Path) -> tuple[Path, Path]:
+    """Create a temporary Spider-style `database/` directory and `dev.json` file."""
+    db_dir = tmp_path / "spider_data" / "database"
+    concert_dir = db_dir / "concert"
+    concert_dir.mkdir(parents=True)
+    db_file = concert_dir / "concert.sqlite"
+
+    conn = sqlite3.connect(db_file)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE singers (
+                singer_id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                country TEXT NOT NULL,
+                age INTEGER NOT NULL
+            );
+
+            INSERT INTO singers (singer_id, name, country, age) VALUES
+                (1, 'Nina', 'USA', 31),
+                (2, 'Liam', 'UK', 27),
+                (3, 'Maya', 'USA', 24),
+                (4, 'Ken', 'Japan', 35);
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    dev_examples = [
+        {
+            "db_id": "concert",
+            "question": "How many singers are from the USA?",
+            "query": "SELECT COUNT(*) FROM singers WHERE country = 'USA';",
+        },
+        {
+            "db_id": "concert",
+            "question": "List singer names ordered by age descending.",
+            "query": "SELECT name FROM singers ORDER BY age DESC;",
+        },
+        {
+            "db_id": "concert",
+            "question": "What is the minimum singer age?",
+            "query": "SELECT MIN(age) FROM singers;",
+        },
+        {
+            "db_id": "concert",
+            "question": "List all distinct countries of singers.",
+            "query": "SELECT DISTINCT country FROM singers;",
+        },
+    ]
+    dev_json = tmp_path / "spider_data" / "dev.json"
+    dev_json.write_text(json.dumps(dev_examples), encoding="utf-8")
+    return dev_json, db_dir
+
+
+class TestColabConfigsAndResume:
+    """Validate `colab_pilot.yaml`, `colab_a100.yaml`, `wandb` fallback, and Hub checkpoint resume."""
+
+    @pytest.mark.parametrize(
+        ("config_path", "expected_steps", "expected_num_gen", "expected_save_steps"),
+        [
+            (PILOT_CONFIG_PATH, 50, 4, 25),
+            (FULL_CONFIG_PATH, 400, 8, 50),
+        ],
+    )
+    def test_colab_configs_load_and_pass_divisibility(
+        self,
+        config_path: Path,
+        expected_steps: int,
+        expected_num_gen: int,
+        expected_save_steps: int,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg = load_training_config(config_path)
+        assert cfg["model_name"] == "Qwen/Qwen3-4B-Instruct-2507"
+        assert cfg["data"]["max_prompt_tokens"] == 1024
+
+        lora_cfg = build_lora_config(cfg["lora"])
+        assert lora_cfg.r == 16
+        assert lora_cfg.lora_alpha == 32
+
+        train_cfg = cfg["training"]
+        assert train_cfg["bf16"] is True
+        assert train_cfg["use_cpu"] is False
+        assert train_cfg["gradient_checkpointing"] is True
+        assert train_cfg["use_vllm"] is True
+        assert train_cfg["vllm_mode"] == "colocate"
+        assert train_cfg["vllm_gpu_memory_utilization"] == pytest.approx(0.3)
+        assert train_cfg["vllm_max_model_length"] == 1536
+        assert train_cfg["vllm_enable_sleep_mode"] is False
+        assert train_cfg["max_steps"] == expected_steps
+        assert train_cfg["num_generations"] == expected_num_gen
+        assert train_cfg["max_completion_length"] == 512
+        assert train_cfg["logging_steps"] == 5
+        assert train_cfg["save_steps"] == expected_save_steps
+        assert train_cfg["push_to_hub"] is True
+        assert train_cfg["hub_strategy"] == "checkpoint"
+        assert train_cfg["hub_private_repo"] is True
+
+        eff_batch = validate_batch_divisibility(train_cfg)
+        assert eff_batch % expected_num_gen == 0
+
+        # Without WANDB_API_KEY, report_to="wandb" falls back cleanly to "none"
+        monkeypatch.delenv("WANDB_API_KEY", raising=False)
+        resolved_no_wandb = resolve_effective_training_kwargs(
+            cfg,
+            env_vars={"hf_model_repo": "env-user/env-repo", "hf_token": "hf_dummy"},
+        )
+        assert resolved_no_wandb["report_to"] == "none"
+
+        # With WANDB_API_KEY present, report_to remains "wandb"
+        resolved_with_wandb = resolve_effective_training_kwargs(
+            cfg,
+            env_vars={"wandb_api_key": "wandb_dummy_key"},
+        )
+        assert resolved_with_wandb["report_to"] == "wandb"
+
+    def test_pilot_and_full_do_not_collide_and_yaml_hub_id_takes_precedence(
+        self,
+    ) -> None:
+        pilot_cfg = load_training_config(PILOT_CONFIG_PATH)
+        full_cfg = load_training_config(FULL_CONFIG_PATH)
+
+        assert pilot_cfg["training"]["output_dir"] != full_cfg["training"]["output_dir"]
+        assert (
+            pilot_cfg["training"]["hub_model_id"]
+            != full_cfg["training"]["hub_model_id"]
+        )
+        assert (
+            pilot_cfg["training"]["hub_model_id"]
+            == "Seb567YU/sql-r1-qwen3-4b-lora-pilot"
+        )
+
+        # Pilot resume_from_checkpoint must be null/disabled so pilot always starts fresh
+        assert pilot_cfg["training"]["resume_from_checkpoint"] is None
+        assert full_cfg["training"]["resume_from_checkpoint"] == "last-checkpoint"
+
+        # Explicit YAML hub_model_id takes precedence over HF_MODEL_REPO env var
+        env_vars = {
+            "hf_model_repo": "other-org/full-run-repo",
+            "hf_token": "hf_dummy",
+        }
+        resolved_pilot = resolve_effective_training_kwargs(pilot_cfg, env_vars=env_vars)
+        assert (
+            resolved_pilot["hub_model_id"] == "Seb567YU/sql-r1-qwen3-4b-lora-pilot"
+        )
+
+        # When YAML hub_model_id is null/missing, HF_MODEL_REPO is used as fallback
+        null_hub_cfg = copy.deepcopy(full_cfg)
+        null_hub_cfg["training"]["hub_model_id"] = None
+        resolved_fallback = resolve_effective_training_kwargs(
+            null_hub_cfg, env_vars=env_vars
+        )
+        assert resolved_fallback["hub_model_id"] == "other-org/full-run-repo"
+
+    def test_resolve_resume_checkpoint_local_and_hub(self, tmp_path: Path) -> None:
+        out_dir = tmp_path / "outputs" / "colab_a100"
+
+        # 0. Null / disabled resume_spec -> None immediately without touching Hub
+        with patch("src.train_grpo.HfApi") as mock_api_cls:
+            assert (
+                resolve_resume_checkpoint(
+                    None,
+                    output_dir=out_dir,
+                    hub_model_id="user/repo",
+                    hf_token="hf_tok",
+                )
+                is None
+            )
+            mock_api_cls.assert_not_called()
+
+        # 1. No local checkpoint and no Hub checkpoint -> None (clean step-0 start)
+        with patch("src.train_grpo.HfApi") as mock_api_cls:
+            mock_api = MagicMock()
+            mock_api.list_repo_files.return_value = ["README.md"]
+            mock_api_cls.return_value = mock_api
+
+            assert (
+                resolve_resume_checkpoint(
+                    "last-checkpoint",
+                    output_dir=out_dir,
+                    hub_model_id="user/repo",
+                    hf_token="hf_tok",
+                )
+                is None
+            )
+
+        # 2. Hub `last-checkpoint/trainer_state.json` exists -> downloads & returns path
+        def _fake_snapshot_download(
+            repo_id: str,
+            local_dir: str,
+            **kwargs: Any,
+        ) -> str:
+            del repo_id, kwargs
+            ckpt_dir = Path(local_dir) / "last-checkpoint"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            (ckpt_dir / "trainer_state.json").write_text("{}", encoding="utf-8")
+            return str(ckpt_dir)
+
+        with (
+            patch("src.train_grpo.HfApi") as mock_api_cls,
+            patch("src.train_grpo.snapshot_download", side_effect=_fake_snapshot_download),
+        ):
+            mock_api = MagicMock()
+            mock_api.list_repo_files.return_value = [
+                "README.md",
+                "last-checkpoint/trainer_state.json",
+            ]
+            mock_api_cls.return_value = mock_api
+
+            resumed = resolve_resume_checkpoint(
+                "last-checkpoint",
+                output_dir=out_dir,
+                hub_model_id="user/repo",
+                hf_token="hf_tok",
+            )
+            assert resumed == str(out_dir / "last-checkpoint")
+
+        # 3. Explicit local checkpoint folder resolves directly
+        explicit_ckpt = tmp_path / "checkpoint-100"
+        explicit_ckpt.mkdir()
+        assert (
+            resolve_resume_checkpoint(str(explicit_ckpt), output_dir=out_dir)
+            == str(explicit_ckpt)
+        )
+
+
+class TestColabNotebookStructure:
+    """Validate `notebooks/run_colab.ipynb` is well-formed JSON with all 7 workflow cells & Hub eval uploads."""
+
+    def test_run_colab_notebook_is_valid_json_with_expected_cells_and_eval_uploads(
+        self,
+    ) -> None:
+        raw_text = NOTEBOOK_PATH.read_text(encoding="utf-8")
+        nb = json.loads(raw_text)
+
+        assert nb["nbformat"] == 4
+        cells = nb["cells"]
+        code_cells = [c for c in cells if c.get("cell_type") == "code"]
+        assert len(code_cells) == 7
+
+        cell_sources = ["".join(c.get("source", [])) for c in code_cells]
+        joined_code = "\n".join(cell_sources)
+
+        assert "nvidia-smi" in joined_code
+        assert "nvcc --version" in joined_code
+        assert "google.colab" in joined_code
+        assert "hf auth login" in joined_code
+        assert "huggingface-cli login" not in joined_code or "deprecated" in joined_code
+        assert "https://github.com/skylinegtr2511-creator/sql-r1-grpo.git" in joined_code
+        assert "1403EGqzIDoHMdQF4c9Bkyl7dZLZ5Wt6J" in joined_code
+        assert "src.eval_bench" in joined_code
+        assert "configs/colab_pilot.yaml" in joined_code
+        assert "configs/colab_a100.yaml" in joined_code
+        assert "runtime.unassign()" in joined_code
+        assert "/content/" not in joined_code
+
+        # Cell 4 (index 3) and Cell 6 (index 5) both upload eval JSONs under `eval/` via HfApi
+        cell_4_src = cell_sources[3]
+        assert "HfApi" in cell_4_src
+        assert "upload_file(" in cell_4_src
+        assert 'path_in_repo="eval/eval_base.json"' in cell_4_src
+        assert 'repo_type="model"' in cell_4_src
+
+        cell_6_src = cell_sources[5]
+        assert "HfApi" in cell_6_src
+        assert "upload_file(" in cell_6_src
+        assert 'path_in_repo="eval/eval_grpo.json"' in cell_6_src
+        assert 'repo_type="model"' in cell_6_src
+
+
+class TestEvalBench:
+    """Unit tests for `src/eval_bench.py` CLI defaults, metric aggregation, and JSON output."""
+
+    def test_qwen3_cli_defaults_and_greedy_flag(self, tmp_path: Path) -> None:
+        args = parse_eval_args(
+            [
+                "--model",
+                "Qwen/Qwen3-4B-Instruct-2507",
+                "--data",
+                "spider_data/dev.json",
+                "--db-dir",
+                str(tmp_path),
+                "--output",
+                str(tmp_path / "out.json"),
+            ]
+        )
+        assert args.temperature == pytest.approx(DEFAULT_TEMPERATURE)
+        assert args.top_p == pytest.approx(DEFAULT_TOP_P)
+        assert args.top_k == DEFAULT_TOP_K
+        assert args.backend == "transformers"
+        assert args.greedy is False
+
+    def test_eval_bench_aggregation_and_json_export(
+        self,
+        tmp_path: Path,
+        spider_eval_env: tuple[Path, Path],
+    ) -> None:
+        dev_json, db_dir = spider_eval_env
+        out_json = tmp_path / "outputs" / "eval_mock.json"
+
+        def _mock_generator(
+            prompts: Sequence[list[dict[str, str]] | str],
+        ) -> tuple[list[str], list[int]]:
+            assert len(prompts) == 4
+            completions = [
+                "<think>\nFilter USA singers and count.\n</think>\n<sql>\nSELECT COUNT(*) FROM singers WHERE country = 'USA';\n</sql>",
+                "<think>\nOrder singers by age ascending.\n</think>\n<sql>\nSELECT name FROM singers ORDER BY age ASC;\n</sql>",
+                "<sql>SELECT MIN(age) FROM singers;</sql>",
+                "<think>\nAttempt destructive table drop.\n</think>\n<sql>\nDROP TABLE singers;\n</sql>",
+            ]
+            token_counts = [12, 16, 8, 10]
+            return completions, token_counts
+
+        report = run_benchmark(
+            model="Qwen/Qwen3-4B-Instruct-2507",
+            adapter=None,
+            data=dev_json,
+            db_dir=db_dir,
+            max_samples=4,
+            backend="transformers",
+            output=out_json,
+            greedy=True,
+            generate_fn=_mock_generator,
+        )
+
+        assert out_json.is_file()
+        saved = json.loads(out_json.read_text(encoding="utf-8"))
+        assert saved == report
+        assert "vllm" not in sys.modules
+
+        assert saved["num_samples"] == 4
+        assert saved["execution_accuracy"] == pytest.approx(0.5)
+        assert saved["syntax_safety_rate"] == pytest.approx(0.75)
+        assert saved["format_compliance_rate"] == pytest.approx(0.75)
+        assert saved["avg_completion_tokens"] == pytest.approx(11.5)
+        assert saved["median_completion_tokens"] == pytest.approx(11.0)
+        assert saved["total_seconds"] > 0.0
+        assert saved["throughput_tokens_per_sec"] > 0.0
+
+        traces = saved["failure_traces"]
+        assert len(traces) == 2
+        assert traces[0]["index"] == 1
+        assert traces[0]["failure_category"] == "result_set_mismatch"
+        assert traces[1]["index"] == 3
+        assert traces[1]["failure_category"] == "unsafe_or_syntax_timeout_error"
+
+    def test_failure_traces_capped_at_20(
+        self,
+        spider_eval_env: tuple[Path, Path],
+    ) -> None:
+        dev_json, db_dir = spider_eval_env
+        base_examples = load_eval_examples(dev_json, db_dir=db_dir)
+        repeated_examples = [base_examples[0] for _ in range(25)]
+
+        def _all_wrong_gen(
+            prompts: Sequence[list[dict[str, str]] | str],
+        ) -> list[str]:
+            return ["<think>wrong</think><sql>SELECT 999;</sql>"] * len(prompts)
+
+        metrics = evaluate_examples(repeated_examples, generate_fn=_all_wrong_gen)
+        assert metrics["num_samples"] == 25
+        assert metrics["execution_accuracy"] == 0.0
+        assert len(metrics["failure_traces"]) == 20

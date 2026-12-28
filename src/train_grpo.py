@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Callable, Mapping, Sequence
 import functools
 import importlib.util
+import json
 import logging
 import os
 from pathlib import Path
@@ -14,8 +15,11 @@ from typing import Any
 
 from datasets import Dataset, DatasetDict, load_from_disk
 from dotenv import load_dotenv
+from huggingface_hub import HfApi, snapshot_download
+from huggingface_hub.errors import HFValidationError, RepositoryNotFoundError
 from peft import LoraConfig
 from transformers import AutoTokenizer, PreTrainedTokenizerBase, TrainerCallback
+from transformers.trainer_utils import get_last_checkpoint
 from trl import GRPOConfig, GRPOTrainer
 import yaml
 
@@ -23,6 +27,7 @@ from src.data import (
     extract_schema_from_sqlite,
     format_spider_dataset,
     format_spider_example,
+    load_schemas_from_tables_json,
     pull_dataset_from_hub,
 )
 from src.rewards import (
@@ -89,6 +94,14 @@ def load_training_config(config_path: Path | str) -> dict[str, Any]:
         raise ValueError(
             f"Removed Transformers/TRL arguments found in `training`: {joined}. "
             "Use `warmup_steps`, `use_cpu`, and `data.max_prompt_tokens` instead."
+        )
+
+    valid_grpo_fields = set(GRPOConfig.__dataclass_fields__.keys())
+    unknown_fields = set(training_section.keys()) - valid_grpo_fields
+    if unknown_fields:
+        joined_unknown = ", ".join(sorted(unknown_fields))
+        raise ValueError(
+            f"Unknown `GRPOConfig` fields in `training` section of {path}: {joined_unknown}"
         )
 
     return cfg
@@ -259,25 +272,63 @@ def load_configured_dataset(
         return dataset
 
     split = str(data_cfg.get("dataset_split", "train"))
-    local_dataset_path = data_cfg.get("dataset_path")
-    if local_dataset_path:
-        loaded = load_from_disk(str(Path(local_dataset_path)))
-        dataset = loaded[split] if isinstance(loaded, DatasetDict) else loaded
-    else:
-        repo_id = data_cfg.get("dataset_repo") or env_vars.get("hf_dataset_repo")
-        dataset = pull_dataset_from_hub(
-            repo_id=repo_id,
-            split=split,
-            token=env_vars.get("hf_token"),
-        )
-        if isinstance(dataset, DatasetDict):
-            dataset = dataset[split]
-
     db_dir_raw = data_cfg.get("db_dir")
     db_dir = Path(db_dir_raw) if db_dir_raw else None
+    tables_json_raw = data_cfg.get("tables_json_path")
+    schemas_by_db = (
+        load_schemas_from_tables_json(Path(tables_json_raw))
+        if tables_json_raw and Path(tables_json_raw).is_file()
+        else None
+    )
+
+    local_dataset_path = data_cfg.get("dataset_path")
+    spider_json_raw = data_cfg.get("spider_json_path")
+    spider_json_path = Path(spider_json_raw) if spider_json_raw else None
+    repo_id = data_cfg.get("dataset_repo") or env_vars.get("hf_dataset_repo")
+
+    dataset: Dataset | None = None
+    if local_dataset_path and Path(local_dataset_path).exists():
+        loaded = load_from_disk(str(Path(local_dataset_path)))
+        dataset = loaded[split] if isinstance(loaded, DatasetDict) else loaded
+    elif spider_json_path is not None and spider_json_path.is_file() and not repo_id:
+        raw_rows = json.loads(spider_json_path.read_text(encoding="utf-8"))
+        dataset = Dataset.from_list(list(raw_rows))
+    elif repo_id:
+        try:
+            pulled = pull_dataset_from_hub(
+                repo_id=repo_id,
+                split=split,
+                token=env_vars.get("hf_token"),
+            )
+            dataset = pulled[split] if isinstance(pulled, DatasetDict) else pulled
+        except Exception as exc:
+            if spider_json_path is not None and spider_json_path.is_file():
+                logger.warning(
+                    "Could not pull dataset from Hub repo %r (%s); falling back to local %s.",
+                    repo_id,
+                    exc,
+                    spider_json_path,
+                )
+                raw_rows = json.loads(spider_json_path.read_text(encoding="utf-8"))
+                dataset = Dataset.from_list(list(raw_rows))
+            else:
+                raise
+    elif spider_json_path is not None and spider_json_path.is_file():
+        raw_rows = json.loads(spider_json_path.read_text(encoding="utf-8"))
+        dataset = Dataset.from_list(list(raw_rows))
+    else:
+        raise ValueError(
+            "No dataset source available. Configure `HF_DATASET_REPO` / `data.dataset_repo`, "
+            "`data.dataset_path`, or `data.spider_json_path`."
+        )
 
     if "prompt" not in dataset.column_names or "gold_sql" not in dataset.column_names:
-        dataset = format_spider_dataset(dataset, db_dir=db_dir, as_messages=True)
+        dataset = format_spider_dataset(
+            dataset,
+            schemas_by_db=schemas_by_db,
+            db_dir=db_dir,
+            as_messages=True,
+        )
 
     if "db_path" not in dataset.column_names:
         if db_dir is None:
@@ -386,11 +437,11 @@ def build_lora_config(lora_cfg: Mapping[str, Any]) -> LoraConfig:
     )
 
 
-def build_grpo_config(
+def resolve_effective_training_kwargs(
     cfg: Mapping[str, Any],
     env_vars: Mapping[str, str | None] | None = None,
-) -> GRPOConfig:
-    """Construct `trl.GRPOConfig` from YAML, compatible with `transformers 5.27.1` & `trl 1.20.0`."""
+) -> dict[str, Any]:
+    """Prepare validated `GRPOConfig` kwargs with env-driven Hub IDs and safe `wandb` fallback."""
     training_dict = dict(cfg["training"])
     forbidden = _REMOVED_TRAINING_ARGS.intersection(training_dict.keys())
     if forbidden:
@@ -399,8 +450,6 @@ def build_grpo_config(
         )
 
     validate_batch_divisibility(training_dict)
-    ensure_vllm_compatible(bool(training_dict.get("use_vllm", False)))
-
     training_dict["output_dir"] = str(Path(training_dict["output_dir"]))
 
     model_init_kwargs = cfg.get("model_init_kwargs")
@@ -411,12 +460,106 @@ def build_grpo_config(
     )
 
     env_lookup = env_vars or {}
+
+    report_to = training_dict.get("report_to", "none")
+    wandb_key = env_lookup.get("wandb_api_key") or os.getenv("WANDB_API_KEY")
+    if not wandb_key:
+        if report_to == "wandb":
+            logger.warning(
+                "`report_to: 'wandb'` requested but `WANDB_API_KEY` is unset; falling back to `report_to='none'`."
+            )
+            training_dict["report_to"] = "none"
+        elif isinstance(report_to, Sequence) and not isinstance(report_to, str) and "wandb" in report_to:
+            remaining = [item for item in report_to if item != "wandb"]
+            logger.warning(
+                "`wandb` requested in `report_to` but `WANDB_API_KEY` is unset; falling back to %r.",
+                remaining or "none",
+            )
+            training_dict["report_to"] = remaining if remaining else "none"
+
     if bool(training_dict.get("push_to_hub", False)):
         if not training_dict.get("hub_model_id") and env_lookup.get("hf_model_repo"):
             training_dict["hub_model_id"] = env_lookup["hf_model_repo"]
         if not training_dict.get("hub_token") and env_lookup.get("hf_token"):
             training_dict["hub_token"] = env_lookup["hf_token"]
 
+    return training_dict
+
+
+def resolve_resume_checkpoint(
+    resume_spec: str | bool | None,
+    output_dir: Path | str,
+    hub_model_id: str | None = None,
+    hf_token: str | None = None,
+) -> str | None:
+    """Resolve a local checkpoint folder or download `last-checkpoint` from Hugging Face Hub."""
+    if not resume_spec:
+        return None
+
+    out_path = Path(output_dir)
+
+    if isinstance(resume_spec, str) and resume_spec not in ("auto", "last-checkpoint"):
+        explicit_path = Path(resume_spec)
+        if explicit_path.is_dir():
+            return str(explicit_path)
+        candidate_in_out = out_path / resume_spec
+        if candidate_in_out.is_dir():
+            return str(candidate_in_out)
+        raise FileNotFoundError(
+            f"Configured `resume_from_checkpoint` directory does not exist: {explicit_path}"
+        )
+
+    # 1. Check local output_dir (`last-checkpoint` or latest `checkpoint-*`)
+    local_last_ckpt = out_path / "last-checkpoint"
+    if (local_last_ckpt / "trainer_state.json").is_file():
+        logger.info("Resuming from local checkpoint directory: %s", local_last_ckpt)
+        return str(local_last_ckpt)
+
+    if out_path.is_dir():
+        detected = get_last_checkpoint(str(out_path))
+        if detected is not None:
+            logger.info("Resuming from latest local checkpoint: %s", detected)
+            return str(Path(detected))
+
+    # 2. Check Hugging Face Hub `last-checkpoint/` subfolder if `hub_model_id` is configured
+    if hub_model_id:
+        try:
+            api = HfApi(token=hf_token)
+            repo_files = api.list_repo_files(repo_id=hub_model_id, repo_type="model")
+            if "last-checkpoint/trainer_state.json" in repo_files:
+                out_path.mkdir(parents=True, exist_ok=True)
+                snapshot_download(
+                    repo_id=hub_model_id,
+                    repo_type="model",
+                    allow_patterns=["last-checkpoint/*", "last-checkpoint/**"],
+                    local_dir=str(out_path),
+                    token=hf_token,
+                )
+                if (local_last_ckpt / "trainer_state.json").is_file():
+                    logger.info(
+                        "Downloaded and resuming from Hub `%s/last-checkpoint` at %s.",
+                        hub_model_id,
+                        local_last_ckpt,
+                    )
+                    return str(local_last_ckpt)
+        except (RepositoryNotFoundError, HFValidationError, OSError) as exc:
+            logger.info(
+                "No existing Hub `last-checkpoint` found in %r (%s); starting training from step 0.",
+                hub_model_id,
+                exc,
+            )
+
+    logger.info("No local or Hub checkpoint found; starting training from step 0.")
+    return None
+
+
+def build_grpo_config(
+    cfg: Mapping[str, Any],
+    env_vars: Mapping[str, str | None] | None = None,
+) -> GRPOConfig:
+    """Construct `trl.GRPOConfig` from YAML, compatible with `transformers 5.27.1` & `trl 1.20.0`."""
+    training_dict = resolve_effective_training_kwargs(cfg, env_vars=env_vars)
+    ensure_vllm_compatible(bool(training_dict.get("use_vllm", False)))
     return GRPOConfig(**training_dict)
 
 
@@ -499,6 +642,14 @@ def run_training(config_path: Path | str) -> None:
     )
     reward_funcs = build_reward_functions(sql_timeout_seconds=sql_timeout)
 
+    resume_checkpoint = resolve_resume_checkpoint(
+        resume_spec=grpo_args.resume_from_checkpoint,
+        output_dir=grpo_args.output_dir,
+        hub_model_id=grpo_args.hub_model_id if grpo_args.push_to_hub else None,
+        hf_token=env_vars.get("hf_token"),
+    )
+    grpo_args.resume_from_checkpoint = resume_checkpoint
+
     trainer = GRPOTrainer(
         model=model_name,
         reward_funcs=reward_funcs,
@@ -509,7 +660,7 @@ def run_training(config_path: Path | str) -> None:
         callbacks=[StepSummaryCallback()],
     )
 
-    trainer.train()
+    trainer.train(resume_from_checkpoint=resume_checkpoint)
 
     if grpo_args.save_strategy != "no":
         trainer.save_model(grpo_args.output_dir)
