@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual Environments
+.venv/
+venv/
+env/
+conda-meta/
+
+# Secrets & Env
+.env
+.env.local
+
+# Models, Checkpoints & Training Outputs
+checkpoints/
+outputs/
+results/
+logs/
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.gguf
+
+# Datasets & Databases
+data/
+*.sqlite
+*.sqlite3
+*.db
+*.parquet
+*.arrow
+
+# Experiment Trackers & Caches
+wandb/
+.cache/
+huggingface/
+
+# Jupyter & OS
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db

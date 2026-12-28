@@ -1,0 +1,17 @@
+# Core ML & Post-Training (torch and vllm are installed separately on Colab A100)
+transformers>=4.51.0
+trl>=0.16.0
+peft>=0.15.0
+datasets>=3.4.0
+accelerate>=1.5.0
+huggingface-hub>=0.30.0
+
+# Config, Logging & Utilities
+pyyaml>=6.0.2
+python-dotenv>=1.0.1
+wandb>=0.19.0
+sqlparse>=0.5.3
+tqdm>=4.67.0
+
+# Local Testing
+pytest>=8.3.0
