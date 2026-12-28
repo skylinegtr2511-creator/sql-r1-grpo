@@ -1,0 +1,66 @@
+# Local 2-step CPU GRPO smoke-test configuration (Windows 11 / Linux)
+# All hyperparameters live here; nothing is hardcoded inside src/train_grpo.py.
+
+model_name: "Qwen/Qwen3-0.6B"
+trust_remote_code: false
+
+model_init_kwargs:
+  dtype: "float32"
+
+lora:
+  r: 8
+  lora_alpha: 16
+  lora_dropout: 0.05
+  bias: "none"
+  task_type: "CAUSAL_LM"
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+
+data:
+  use_synthetic_smoke_data: true
+  max_prompt_tokens: 512
+  dataset_split: "train"
+  sql_timeout_seconds: 2.0
+  # Optional Phase 3 overrides (defaults to HF_DATASET_REPO from .env when synthetic data is false):
+  # dataset_repo: "Seb567YU/sql-r1-prompts"
+  # db_dir: "data/spider/database"
+
+training:
+  output_dir: "outputs/local_smoke"
+  use_cpu: true
+  bf16: false
+  fp16: false
+  use_vllm: false
+  vllm_mode: "colocate"
+  max_steps: 2
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 1
+  num_generations: 2
+  max_completion_length: 64
+  learning_rate: 1.0e-5
+  warmup_steps: 0
+  weight_decay: 0.0
+  lr_scheduler_type: "cosine"
+  beta: 0.04
+  temperature: 1.0
+  activation_checkpointing: false
+  logging_steps: 1
+  save_strategy: "no"
+  push_to_hub: false
+  report_to: "none"
+  remove_unused_columns: false
+  seed: 42
+
+  # Phase 3 Hugging Face Hub & checkpoint streaming placeholders (enable from YAML alone):
+  # save_strategy: "steps"
+  # save_steps: 50
+  # push_to_hub: true
+  # hub_model_id: "Seb567YU/sql-r1-qwen3-4b-lora"
+  # hub_strategy: "checkpoint"
+  # report_to: "wandb"
