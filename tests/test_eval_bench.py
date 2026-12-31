@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import ast
 import copy
 import json
 from pathlib import Path
@@ -276,10 +277,18 @@ class TestColabNotebookStructure:
 
         assert nb["nbformat"] == 4
         cells = nb["cells"]
+        markdown_cells = [c for c in cells if c.get("cell_type") == "markdown"]
         code_cells = [c for c in cells if c.get("cell_type") == "code"]
+        assert len(markdown_cells) == 1
         assert len(code_cells) == 7
 
         cell_sources = ["".join(c.get("source", [])) for c in code_cells]
+        for idx, src in enumerate(cell_sources, start=1):
+            python_only = "\n".join(
+                line for line in src.splitlines() if not line.lstrip().startswith("!")
+            )
+            ast.parse(python_only, filename=f"run_colab_cell_{idx}.py")
+
         joined_code = "\n".join(cell_sources)
 
         assert "nvidia-smi" in joined_code
@@ -295,18 +304,61 @@ class TestColabNotebookStructure:
         assert "runtime.unassign()" in joined_code
         assert "/content/" not in joined_code
 
-        # Cell 4 (index 3) and Cell 6 (index 5) both upload eval JSONs under `eval/` via HfApi
+        # Cell 2 (index 1) prints installed versions of core ML/RL dependencies before Cell 3
+        cell_2_src = cell_sources[1]
+        for pkg_token in (
+            "torch.__version__",
+            "torch.cuda.is_available()",
+            "torch.version.cuda",
+            "transformers.__version__",
+            "trl.__version__",
+            "datasets.__version__",
+            "huggingface_hub.__version__",
+            "vllm.__version__",
+        ):
+            assert pkg_token in cell_2_src
+
+        # Cell 4 (index 3) runs eval_bench via subprocess.run(..., check=True), does not pass unsupported
+        # --max-model-len yet, creates repo, and uploads eval/eval_base.json under repo_type="model"
         cell_4_src = cell_sources[3]
+        assert "subprocess.run(" in cell_4_src
+        assert "check=True" in cell_4_src
+        assert "!python" not in cell_4_src
+        assert '"--max-model-len"' not in cell_4_src
+        assert "create_repo(" in cell_4_src
+        assert "exist_ok=True" in cell_4_src
         assert "HfApi" in cell_4_src
         assert "upload_file(" in cell_4_src
         assert 'path_in_repo="eval/eval_base.json"' in cell_4_src
         assert 'repo_type="model"' in cell_4_src
+        assert "FileNotFoundError" in cell_4_src
 
+        # Cell 6 (index 5) uses RUN_FULL_TRAINING / RUN_POST_EVAL flags, subprocess.run(..., check=True),
+        # explicit skip/error prints, and uploads eval/eval_grpo.json under repo_type="model"
         cell_6_src = cell_sources[5]
+        assert "RUN_FULL_TRAINING = True" in cell_6_src
+        assert "RUN_POST_EVAL = True" in cell_6_src
+        assert "# !python" not in cell_6_src
+        assert cell_6_src.count("subprocess.run(") == 2
+        assert cell_6_src.count("check=True") == 2
+        assert '"--max-model-len"' not in cell_6_src
+        assert "create_repo(" in cell_6_src
+        assert "exist_ok=True" in cell_6_src
         assert "HfApi" in cell_6_src
         assert "upload_file(" in cell_6_src
         assert 'path_in_repo="eval/eval_grpo.json"' in cell_6_src
         assert 'repo_type="model"' in cell_6_src
+
+        # Cell 7 (index 6) defaults AUTO_UNASSIGN_RUNTIME = True and has an explicit else warning (no silent no-op)
+        cell_7_src = cell_sources[6]
+        assert "AUTO_UNASSIGN_RUNTIME = True" in cell_7_src
+        assert 'print("Disconnecting Colab runtime...")' in cell_7_src
+        assert "runtime.unassign()" in cell_7_src
+        assert "else:" in cell_7_src
+        assert (
+            "WARNING: Runtime NOT disconnected (AUTO_UNASSIGN_RUNTIME=False) — "
+            "disconnect manually to stop burning A100 units."
+        ) in cell_7_src
 
 
 class TestEvalBench:
