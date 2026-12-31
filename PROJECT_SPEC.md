@@ -16,9 +16,11 @@ Train a compact 4B open-weights LLM to reason step-by-step and output executable
 ## 3. Output Format Contract
 Every model completion must strictly follow:
 ```xml
-<think>
+<reasoning>
 Step-by-step reasoning over the provided tables, columns, joins, and filters.
-</think>
+</reasoning>
 <sql>
 SELECT ...;
 </sql>
+```
+Note: `<reasoning>...</reasoning>` is used instead of `<think>...</think>` because `Qwen/Qwen3-4B-Instruct-2507` encodes `<think>`/`</think>` as special-style single tokens (`151667`/`151668`) and substitutes `<tool_call>`, whereas `<reasoning>`/`</reasoning>` tokenizes as standard subwords matching `<sql>`/`</sql>`.

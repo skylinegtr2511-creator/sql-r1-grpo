@@ -22,11 +22,11 @@ SYSTEM_PROMPT: str = (
     "reason step-by-step about the relevant tables, columns, joins, aggregations, and filters, "
     "then produce a single read-only SQLite `SELECT` query.\n\n"
     "Output Format Rules:\n"
-    "1. Always wrap your schema reasoning in `<think>...</think>` tags.\n"
-    "2. Immediately follow `</think>` with `<sql>...</sql>` containing ONLY the executable SQLite `SELECT` query (no markdown fences).\n"
-    "3. Output nothing before `<think>`, between `</think>` and `<sql>`, or after `</sql>`.\n\n"
+    "1. Always wrap your schema reasoning in `<reasoning>...</reasoning>` tags.\n"
+    "2. Immediately follow `</reasoning>` with `<sql>...</sql>` containing ONLY the executable SQLite `SELECT` query (no markdown fences).\n"
+    "3. Output nothing before `<reasoning>`, between `</reasoning>` and `<sql>`, or after `</sql>`.\n\n"
     "Example:\n"
-    "<think>Filter singers where country = 'USA' and count matching rows.</think><sql>SELECT COUNT(*) FROM singers WHERE country = 'USA';</sql>"
+    "<reasoning>Filter singers where country = 'USA' and count matching rows.</reasoning><sql>SELECT COUNT(*) FROM singers WHERE country = 'USA';</sql>"
 )
 
 _SPIDER_TYPE_MAP: Mapping[str, str] = {
@@ -179,7 +179,7 @@ def format_spider_user_prompt(
         "Schema:\n"
         f"```sql\n{ddl_block}\n```\n\n"
         f"Question:\n{clean_question}\n\n"
-        "Provide your step-by-step reasoning inside <think>...</think> tags, "
+        "Provide your step-by-step reasoning inside <reasoning>...</reasoning> tags, "
         "followed immediately by the final SQLite SELECT query inside <sql>...</sql> tags."
     )
 
@@ -190,7 +190,7 @@ def format_spider_prompt(
     db_id: str | None = None,
     as_messages: bool = True,
 ) -> list[dict[str, str]] | str:
-    """Build a `<think>`/`<sql>` Spider prompt as TRL chat messages or a single string."""
+    """Build a `<reasoning>`/`<sql>` Spider prompt as TRL chat messages or a single string."""
     user_prompt = format_spider_user_prompt(schema=schema, question=question, db_id=db_id)
     if as_messages:
         return [

@@ -14,7 +14,7 @@ from typing import Any
 import sqlparse
 from sqlparse import tokens as T
 
-FORMAT_THINK_REWARD: float = 0.05
+FORMAT_REASONING_REWARD: float = 0.05
 FORMAT_SQL_REWARD: float = 0.05
 FORMAT_STRICT_BONUS: float = 0.10
 FORMAT_REWARD: float = 0.2
@@ -53,14 +53,14 @@ FORBIDDEN_SQL_KEYWORDS: frozenset[str] = frozenset(
 )
 
 _STRICT_COMPLETION_RE = re.compile(
-    r"^\s*<think>(.*?)</think>\s*<sql>(.*?)</sql>\s*$",
+    r"^\s*<reasoning>(.*?)</reasoning>\s*<sql>(.*?)</sql>\s*$",
     re.DOTALL,
 )
-_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+_REASONING_BLOCK_RE = re.compile(r"<reasoning>(.*?)</reasoning>", re.DOTALL)
 _SQL_BLOCK_RE = re.compile(r"<sql>(.*?)</sql>", re.DOTALL)
 _OPEN_SQL_TAG_RE = re.compile(r"<sql\s*>", re.IGNORECASE)
 _CLOSE_SQL_TAG_RE = re.compile(r"</sql\s*>", re.IGNORECASE)
-_ANY_TAG_RE = re.compile(r"</?(?:think|sql)\s*>", re.IGNORECASE)
+_ANY_TAG_RE = re.compile(r"</?(?:reasoning|sql|think|tool_call)\s*>", re.IGNORECASE)
 
 _ALLOWED_SQLITE_ACTIONS: frozenset[int] = frozenset(
     {
@@ -106,7 +106,7 @@ def extract_completion_text(completion: str | Sequence[Mapping[str, Any]]) -> st
 def parse_strict_completion(
     completion: str | Sequence[Mapping[str, Any]],
 ) -> tuple[str, str] | None:
-    """Parse strict `<think>...</think>` followed by `<sql>...</sql>` with non-empty content."""
+    """Parse strict `<reasoning>...</reasoning>` followed by `<sql>...</sql>` with non-empty content."""
     text = extract_completion_text(completion)
     if not text:
         return None
@@ -115,16 +115,16 @@ def parse_strict_completion(
     if match is None:
         return None
 
-    think_raw, sql_raw = match.group(1), match.group(2)
-    if _ANY_TAG_RE.search(think_raw) or _ANY_TAG_RE.search(sql_raw):
+    reasoning_raw, sql_raw = match.group(1), match.group(2)
+    if _ANY_TAG_RE.search(reasoning_raw) or _ANY_TAG_RE.search(sql_raw):
         return None
 
-    think_clean = think_raw.strip()
+    reasoning_clean = reasoning_raw.strip()
     sql_clean = sql_raw.strip()
-    if not think_clean or not sql_clean:
+    if not reasoning_clean or not sql_clean:
         return None
 
-    return think_clean, sql_clean
+    return reasoning_clean, sql_clean
 
 
 def extract_sql(completion: str | Sequence[Mapping[str, Any]]) -> str | None:
@@ -350,7 +350,7 @@ def _has_non_empty_tag_block(text: str, block_re: re.Pattern[str]) -> bool:
 
 
 def compute_format_reward(completion: str | Sequence[Mapping[str, Any]]) -> float:
-    """Compute graduated format reward up to +0.20 (+0.05 `<think>`, +0.05 `<sql>`, +0.10 strict contract)."""
+    """Compute graduated format reward up to +0.20 (+0.05 `<reasoning>`, +0.05 `<sql>`, +0.10 strict contract)."""
     if parse_strict_completion(completion) is not None:
         return FORMAT_REWARD
 
@@ -359,8 +359,8 @@ def compute_format_reward(completion: str | Sequence[Mapping[str, Any]]) -> floa
         return 0.0
 
     score = 0.0
-    if _has_non_empty_tag_block(text, _THINK_BLOCK_RE):
-        score += FORMAT_THINK_REWARD
+    if _has_non_empty_tag_block(text, _REASONING_BLOCK_RE):
+        score += FORMAT_REASONING_REWARD
     if _has_non_empty_tag_block(text, _SQL_BLOCK_RE):
         score += FORMAT_SQL_REWARD
     return round(score, 4)

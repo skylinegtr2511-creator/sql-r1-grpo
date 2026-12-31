@@ -175,7 +175,7 @@ def test_synthetic_smoke_dataset_columns_match_reward_kwargs(tmp_path: Path) -> 
     assert expected_cols.issubset(set(dataset.column_names))
 
     completions = [
-        f"<think>\nReason step by step for row {idx}.\n</think>\n<sql>\n{row['gold_sql']}\n</sql>"
+        f"<reasoning>\nReason step by step for row {idx}.\n</reasoning>\n<sql>\n{row['gold_sql']}\n</sql>"
         for idx, row in enumerate(dataset)
     ]
     reward_kwargs = {

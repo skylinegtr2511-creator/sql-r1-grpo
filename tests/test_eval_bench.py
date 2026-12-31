@@ -478,10 +478,10 @@ class TestEvalBench:
         ) -> tuple[list[str], list[int]]:
             assert len(prompts) == 4
             completions = [
-                "<think>\nFilter USA singers and count.\n</think>\n<sql>\nSELECT COUNT(*) FROM singers WHERE country = 'USA';\n</sql>",
-                "<think>\nOrder singers by age ascending.\n</think>\n<sql>\nSELECT name FROM singers ORDER BY age ASC;\n</sql>",
+                "<reasoning>\nFilter USA singers and count.\n</reasoning>\n<sql>\nSELECT COUNT(*) FROM singers WHERE country = 'USA';\n</sql>",
+                "<reasoning>\nOrder singers by age ascending.\n</reasoning>\n<sql>\nSELECT name FROM singers ORDER BY age ASC;\n</sql>",
                 "<sql>SELECT MIN(age) FROM singers;</sql>",
-                "<think>\nAttempt destructive table drop.\n</think>\n<sql>\nDROP TABLE singers;\n</sql>",
+                "<reasoning>\nAttempt destructive table drop.\n</reasoning>\n<sql>\nDROP TABLE singers;\n</sql>",
             ]
             token_counts = [12, 16, 8, 10]
             return completions, token_counts
@@ -530,7 +530,7 @@ class TestEvalBench:
         def _all_wrong_gen(
             prompts: Sequence[list[dict[str, str]] | str],
         ) -> list[str]:
-            return ["<think>wrong</think><sql>SELECT 999;</sql>"] * len(prompts)
+            return ["<reasoning>wrong</reasoning><sql>SELECT 999;</sql>"] * len(prompts)
 
         metrics = evaluate_examples(repeated_examples, generate_fn=_all_wrong_gen)
         assert metrics["num_samples"] == 25

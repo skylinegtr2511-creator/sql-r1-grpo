@@ -73,8 +73,9 @@ def test_extract_schema_and_format_spider_example(tmp_path: Path) -> None:
     assert record["db_id"] == "shop"
     assert record["gold_sql"] == "SELECT COUNT(*) FROM items WHERE price > 10;"
     assert isinstance(record["prompt"], list)
-    assert "<think>" in record["prompt"][0]["content"]
+    assert "<reasoning>" in record["prompt"][0]["content"]
     assert "<sql>" in record["prompt"][0]["content"]
+    assert "<reasoning>" in record["prompt"][1]["content"]
     assert "CREATE TABLE items" in record["prompt"][1]["content"]
 
     plain_prompt = format_spider_prompt(
@@ -84,14 +85,14 @@ def test_extract_schema_and_format_spider_example(tmp_path: Path) -> None:
         as_messages=False,
     )
     assert isinstance(plain_prompt, str)
-    assert "<think>" in plain_prompt and "<sql>" in plain_prompt
+    assert "<reasoning>" in plain_prompt and "<sql>" in plain_prompt
 
-    # System prompt must include a concrete 1-line <think>...</think><sql>SELECT ...</sql> example
+    # System prompt must include a concrete 1-line <reasoning>...</reasoning><sql>SELECT ...</sql> example
     # that itself passes strict format parsing (0.20 format reward).
     example_lines = [
         line.strip()
         for line in SYSTEM_PROMPT.splitlines()
-        if line.strip().startswith("<think>") and line.strip().endswith("</sql>")
+        if line.strip().startswith("<reasoning>") and line.strip().endswith("</sql>")
     ]
     assert len(example_lines) == 1
     assert parse_strict_completion(example_lines[0]) is not None

@@ -12,10 +12,10 @@ import pytest
 from src.rewards import (
     DEFAULT_SQL_TIMEOUT_SECONDS,
     EXECUTION_ACCURACY_REWARD,
+    FORMAT_REASONING_REWARD,
     FORMAT_REWARD,
     FORMAT_SQL_REWARD,
     FORMAT_STRICT_BONUS,
-    FORMAT_THINK_REWARD,
     SAFETY_SYNTAX_REWARD,
     SQLTimeoutError,
     UnsafeSQLError,
@@ -78,15 +78,15 @@ def sample_db(tmp_path: Path) -> Path:
     return db_file
 
 
-def _wrap_completion(think: str, sql: str) -> str:
-    return f"<think>\n{think}\n</think>\n<sql>\n{sql}\n</sql>"
+def _wrap_completion(reasoning: str, sql: str) -> str:
+    return f"<reasoning>\n{reasoning}\n</reasoning>\n<sql>\n{sql}\n</sql>"
 
 
 class TestCompletionParsingAndFormatReward:
     """Tests for `extract_completion_text`, `parse_strict_completion`, `extract_sql`, and format rewards."""
 
     def test_extract_completion_text_string_and_messages(self) -> None:
-        raw = "<think>reason</think><sql>SELECT 1;</sql>"
+        raw = "<reasoning>reason</reasoning><sql>SELECT 1;</sql>"
         assert extract_completion_text(raw) == raw
         chat = [{"role": "assistant", "content": raw}]
         assert extract_completion_text(chat) == raw
@@ -106,9 +106,9 @@ class TestCompletionParsingAndFormatReward:
         assert format_reward([comp]) == [pytest.approx(0.2)]
 
     def test_chat_message_completion_awards_0_2(self) -> None:
-        msg = [{"role": "assistant", "content": "<think>Step 1</think><sql>SELECT 1;</sql>"}]
+        msg = [{"role": "assistant", "content": "<reasoning>Step 1</reasoning><sql>SELECT 1;</sql>"}]
         assert compute_format_reward(msg) == pytest.approx(0.2)
-        assert FORMAT_THINK_REWARD + FORMAT_SQL_REWARD + FORMAT_STRICT_BONUS == pytest.approx(
+        assert FORMAT_REASONING_REWARD + FORMAT_SQL_REWARD + FORMAT_STRICT_BONUS == pytest.approx(
             FORMAT_REWARD
         )
 
@@ -116,17 +116,17 @@ class TestCompletionParsingAndFormatReward:
         ("partial_completion", "expected_reward"),
         [
             ("<sql>SELECT * FROM employees;</sql>", 0.05),
-            ("<think>Only thinking</think>", 0.05),
-            ("<think>   </think><sql>SELECT 1;</sql>", 0.05),
-            ("<think>Valid thought</think><sql>   \n  </sql>", 0.05),
-            ("<think>nested <sql>SELECT 1;</sql></think>", 0.05),
-            ("<sql>SELECT 1;</sql><think>Reversed order</think>", 0.10),
-            ("Prefix text <think>thought</think><sql>SELECT 1;</sql>", 0.10),
-            ("<think>thought</think> middle text <sql>SELECT 1;</sql>", 0.10),
-            ("<think>thought</think><sql>SELECT 1;</sql> trailing text", 0.10),
-            ("<think>first</think><think>second</think><sql>SELECT 1;</sql>", 0.10),
-            ("<think>thought</think><sql>SELECT 1;</sql><sql>SELECT 2;</sql>", 0.10),
-            ("<think>nested <sql>tag</sql></think><sql>SELECT 1;</sql>", 0.05),
+            ("<reasoning>Only reasoning</reasoning>", 0.05),
+            ("<reasoning>   </reasoning><sql>SELECT 1;</sql>", 0.05),
+            ("<reasoning>Valid reasoning</reasoning><sql>   \n  </sql>", 0.05),
+            ("<reasoning>nested <sql>SELECT 1;</sql></reasoning>", 0.05),
+            ("<sql>SELECT 1;</sql><reasoning>Reversed order</reasoning>", 0.10),
+            ("Prefix text <reasoning>thought</reasoning><sql>SELECT 1;</sql>", 0.10),
+            ("<reasoning>thought</reasoning> middle text <sql>SELECT 1;</sql>", 0.10),
+            ("<reasoning>thought</reasoning><sql>SELECT 1;</sql> trailing text", 0.10),
+            ("<reasoning>first</reasoning><reasoning>second</reasoning><sql>SELECT 1;</sql>", 0.10),
+            ("<reasoning>thought</reasoning><sql>SELECT 1;</sql><sql>SELECT 2;</sql>", 0.10),
+            ("<reasoning>nested <sql>tag</sql></reasoning><sql>SELECT 1;</sql>", 0.05),
         ],
     )
     def test_graduated_partial_format_reward(
@@ -137,6 +137,12 @@ class TestCompletionParsingAndFormatReward:
         assert parse_strict_completion(partial_completion) is None
         assert compute_format_reward(partial_completion) == pytest.approx(expected_reward)
 
+    def test_tool_call_substitution_does_not_earn_reasoning_or_strict_bonus(self) -> None:
+        tool_call_with_sql = "<tool_call>\nFilter singers by USA.\n</tool_call>\n<sql>\nSELECT 1;\n</sql>"
+        assert parse_strict_completion(tool_call_with_sql) is None
+        assert compute_format_reward(tool_call_with_sql) == pytest.approx(FORMAT_SQL_REWARD)
+        assert compute_format_reward("<tool_call>Filter singers by USA.</tool_call>") == 0.0
+
     @pytest.mark.parametrize(
         "zero_completion",
         [
@@ -144,9 +150,9 @@ class TestCompletionParsingAndFormatReward:
             "   \n\t  ",
             "SELECT * FROM employees;",
             "```sql\nSELECT * FROM employees;\n```",
-            "<think>   </think>",
+            "<reasoning>   </reasoning>",
             "<sql>   \n  </sql>",
-            "<think>   </think><sql>   \n  </sql>",
+            "<reasoning>   </reasoning><sql>   \n  </sql>",
         ],
     )
     def test_empty_or_bare_sql_format_returns_zero(self, zero_completion: str) -> None:
@@ -167,7 +173,7 @@ class TestCompletionParsingAndFormatReward:
         [
             "SELECT COUNT(*) FROM departments;",
             "```sql\nSELECT COUNT(*) FROM departments;\n```",
-            "<think>Count departments without sql tags.</think>\nSELECT COUNT(*) FROM departments;",
+            "<reasoning>Count departments without sql tags.</reasoning>\nSELECT COUNT(*) FROM departments;",
             "<sql>SELECT COUNT(*) FROM departments;",
             "SELECT COUNT(*) FROM departments;</sql>",
         ],
