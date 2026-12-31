@@ -40,9 +40,18 @@ DEFAULT_MAX_MODEL_LEN: int = 4096
 DEFAULT_BATCH_SIZE: int = 8
 MAX_FAILURE_TRACES: int = 20
 
+FAILURE_CATEGORIES: tuple[str, ...] = (
+    "missing_or_malformed_sql_tag",
+    "unsafe_or_syntax_timeout_error",
+    "result_mismatch_with_format_violation",
+    "result_set_mismatch",
+)
+
 GenerateFn = Callable[
     [Sequence[list[dict[str, str]] | str]],
-    Sequence[str] | tuple[Sequence[str], Sequence[int]],
+    Sequence[str]
+    | tuple[Sequence[str], Sequence[int]]
+    | tuple[Sequence[str], Sequence[int], Sequence[str | None]],
 ]
 
 
@@ -153,47 +162,78 @@ def evaluate_examples(
     sql_timeout: float = DEFAULT_SQL_TIMEOUT_SECONDS,
     max_failure_traces: int = MAX_FAILURE_TRACES,
     token_counter: Callable[[str], int] | None = None,
+    max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
 ) -> dict[str, Any]:
     """Run generation + Phase 1 SQLite scoring across formatted Spider examples and aggregate metrics."""
     if not examples:
         raise ValueError("Cannot evaluate an empty list of examples.")
+    if max_new_tokens <= 0:
+        raise ValueError(f"`max_new_tokens` must be positive, got {max_new_tokens}.")
 
     prompts = [ex["prompt"] for ex in examples]
 
     start_time = time.perf_counter()
     gen_result = generate_fn(prompts)
 
+    finish_reasons: list[str | None]
     if (
+        isinstance(gen_result, tuple)
+        and len(gen_result) == 3
+        and not isinstance(gen_result[0], str)
+    ):
+        completions = [str(c) for c in gen_result[0]]
+        completion_token_counts = [int(n) for n in gen_result[1]]
+        finish_reasons = [
+            str(r) if isinstance(r, str) else None for r in gen_result[2]
+        ]
+    elif (
         isinstance(gen_result, tuple)
         and len(gen_result) == 2
         and not isinstance(gen_result[0], str)
     ):
         completions = [str(c) for c in gen_result[0]]
         completion_token_counts = [int(n) for n in gen_result[1]]
+        finish_reasons = [None] * len(completions)
     else:
         completions = [str(c) for c in gen_result]  # type: ignore[arg-type]
         if token_counter is not None:
             completion_token_counts = [int(token_counter(c)) for c in completions]
         else:
             completion_token_counts = [len(c.split()) for c in completions]
+        finish_reasons = [None] * len(completions)
 
-    if len(completions) != len(examples) or len(completion_token_counts) != len(examples):
+    if (
+        len(completions) != len(examples)
+        or len(completion_token_counts) != len(examples)
+        or len(finish_reasons) != len(examples)
+    ):
         raise ValueError(
-            f"Expected {len(examples)} completions/token counts, got "
-            f"{len(completions)} completions and {len(completion_token_counts)} token counts."
+            f"Expected {len(examples)} completions/token counts/finish reasons, got "
+            f"{len(completions)} completions, {len(completion_token_counts)} token counts, "
+            f"and {len(finish_reasons)} finish reasons."
         )
 
     num_samples = len(examples)
     ex_hits = 0
     safe_hits = 0
     format_hits = 0
+    total_failures = 0
+    truncated_count = 0
+    failure_category_counts: dict[str, int] = {cat: 0 for cat in FAILURE_CATEGORIES}
     failure_traces: list[dict[str, Any]] = []
 
-    for idx, (example, completion, tok_len) in enumerate(
-        zip(examples, completions, completion_token_counts)
+    for idx, (example, completion, tok_len, finish_reason) in enumerate(
+        zip(examples, completions, completion_token_counts, finish_reasons)
     ):
         db_path = Path(str(example["db_path"]))
         gold_sql = str(example["gold_sql"])
+
+        is_truncated = (
+            finish_reason == "length"
+            if finish_reason is not None
+            else tok_len >= max_new_tokens
+        )
+        truncated_count += int(is_truncated)
 
         format_ok = parse_strict_completion(completion) is not None
         safety_ok = (
@@ -216,25 +256,31 @@ def evaluate_examples(
         safe_hits += int(safety_ok)
         ex_hits += int(accuracy_ok)
 
-        if not accuracy_ok and len(failure_traces) < max_failure_traces:
-            failure_traces.append(
-                {
-                    "index": idx,
-                    "db_id": str(example.get("db_id", "")),
-                    "question": str(example.get("question", "")),
-                    "gold_sql": gold_sql,
-                    "predicted_sql": extract_sql(completion),
-                    "completion_tokens": tok_len,
-                    "format_compliant": format_ok,
-                    "syntax_safe": safety_ok,
-                    "failure_category": _classify_failure(
-                        completion,
-                        format_compliant=format_ok,
-                        syntax_safe=safety_ok,
-                    ),
-                    "raw_completion": completion,
-                }
+        if not accuracy_ok:
+            total_failures += 1
+            failure_category = _classify_failure(
+                completion,
+                format_compliant=format_ok,
+                syntax_safe=safety_ok,
             )
+            failure_category_counts[failure_category] = (
+                failure_category_counts.get(failure_category, 0) + 1
+            )
+            if len(failure_traces) < max_failure_traces:
+                failure_traces.append(
+                    {
+                        "index": idx,
+                        "db_id": str(example.get("db_id", "")),
+                        "question": str(example.get("question", "")),
+                        "gold_sql": gold_sql,
+                        "predicted_sql": extract_sql(completion),
+                        "completion_tokens": tok_len,
+                        "format_compliant": format_ok,
+                        "syntax_safe": safety_ok,
+                        "failure_category": failure_category,
+                        "raw_completion": completion,
+                    }
+                )
 
     total_seconds = max(time.perf_counter() - start_time, 1e-6)
     total_tokens = sum(completion_token_counts)
@@ -247,6 +293,10 @@ def evaluate_examples(
         "execution_accuracy": round(ex_hits / num_samples, 6),
         "syntax_safety_rate": round(safe_hits / num_samples, 6),
         "format_compliance_rate": round(format_hits / num_samples, 6),
+        "total_failures": total_failures,
+        "failure_category_counts": failure_category_counts,
+        "truncated_count": truncated_count,
+        "truncation_rate": round(truncated_count / num_samples, 6),
         "avg_completion_tokens": round(avg_tokens, 2),
         "median_completion_tokens": round(median_tokens, 2),
         "total_completion_tokens": total_tokens,
@@ -428,7 +478,7 @@ def build_vllm_generator(
 
     def _generate(
         prompts: Sequence[list[dict[str, str]] | str],
-    ) -> tuple[list[str], list[int]]:
+    ) -> tuple[list[str], list[int], list[str | None]]:
         texts = _render_prompts_for_tokenizer(prompts, tokenizer)
         outputs = llm.generate(
             texts,
@@ -437,7 +487,13 @@ def build_vllm_generator(
         )
         completions = [out.outputs[0].text for out in outputs]
         token_counts = [len(out.outputs[0].token_ids) for out in outputs]
-        return completions, token_counts
+        finish_reasons: list[str | None] = [
+            raw_reason if isinstance(raw_reason, str) else None
+            for raw_reason in (
+                getattr(out.outputs[0], "finish_reason", None) for out in outputs
+            )
+        ]
+        return completions, token_counts, finish_reasons
 
     return _generate
 
@@ -508,6 +564,7 @@ def run_benchmark(
         examples=examples,
         generate_fn=generate_fn,
         sql_timeout=sql_timeout,
+        max_new_tokens=max_new_tokens,
     )
     gen_config: dict[str, Any] = {
         "temperature": effective_temp,

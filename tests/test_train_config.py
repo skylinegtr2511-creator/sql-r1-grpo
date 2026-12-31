@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import sys
@@ -12,23 +13,33 @@ from typing import Any
 from datasets import Dataset
 import pyarrow as pa
 import pytest
+import yaml
 
+from src.data import is_hard_sql
 from src.train_grpo import (
     DEFAULT_DATASET_SEED,
+    DEFAULT_EASY_REPLAY_RATIO,
     build_grpo_config,
     build_lora_config,
     build_reward_functions,
     build_synthetic_smoke_dataset,
+    filter_dataset_by_difficulty,
     filter_prompts_by_token_length,
     load_configured_dataset,
     load_training_config,
     resolve_dataset_seed,
+    resolve_effective_training_kwargs,
     shuffle_training_dataset,
     strip_spider_sql_ast,
     validate_batch_divisibility,
+    validate_easy_replay_ratio,
 )
 
-SMOKE_CONFIG_PATH = Path(__file__).resolve().parents[1] / "configs" / "local_smoke.yaml"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SMOKE_CONFIG_PATH = REPO_ROOT / "configs" / "local_smoke.yaml"
+PILOT_CONFIG_PATH = REPO_ROOT / "configs" / "colab_pilot.yaml"
+V1_A100_CONFIG_PATH = REPO_ROOT / "configs" / "colab_a100.yaml"
+V2_A100_CONFIG_PATH = REPO_ROOT / "configs" / "colab_a100_v2.yaml"
 
 
 class _WhitespaceDummyTokenizer:
@@ -275,3 +286,224 @@ def test_resolve_dataset_seed_and_deterministic_shuffling() -> None:
     assert list(shuffled_a["idx"]) != list(range(20))
     # First batch of 4 is no longer monopolized by a single Spider database
     assert len(set(shuffled_a["db_id"][:4])) > 1
+
+
+def test_difficulty_filtering_easy_replay_math_determinism_and_logging(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 8 hard queries + 10 easy queries (simulating Spider rows after strip_spider_sql_ast)
+    raw_rows: list[dict[str, Any]] = []
+    for i in range(8):
+        raw_rows.append(
+            {
+                "id": f"hard_{i}",
+                "query": f"SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.x = {i};",
+                "sql": {"select": [False, []], "from": {}},
+            }
+        )
+    for j in range(10):
+        raw_rows.append(
+            {
+                "id": f"easy_{j}",
+                "query": f"SELECT name FROM singers WHERE singer_id = {j};",
+                "sql": {"select": [False, []], "from": {}},
+            }
+        )
+
+    stripped_rows = strip_spider_sql_ast(raw_rows)
+    assert all("sql" not in r for r in stripped_rows)
+    ds = Dataset.from_list(stripped_rows)
+
+    # easy_replay_ratio = 0.20 -> easy_keep = min(10, round(8 * 0.20 / 0.80)) = 2 -> total = 10
+    with caplog.at_level(logging.INFO, logger="src.train_grpo"):
+        filtered_42_a = filter_dataset_by_difficulty(
+            ds,
+            easy_replay_ratio=0.20,
+            dataset_seed=42,
+        )
+
+    assert len(filtered_42_a) == 10
+    kept_hard = [r for r in filtered_42_a if is_hard_sql(r["query"])]
+    kept_easy = [r for r in filtered_42_a if not is_hard_sql(r["query"])]
+    assert len(kept_hard) == 8
+    assert len(kept_easy) == 2
+    assert len({r["id"] for r in kept_easy}) == 2  # sampled without replacement
+
+    assert "total_after_length_filter=18" in caplog.text
+    assert "hard_count=8" in caplog.text
+    assert "easy_total=10" in caplog.text
+    assert "easy_kept=2" in caplog.text
+    assert "final_dataset_size=10" in caplog.text
+
+    # Determinism under identical dataset_seed vs different dataset_seed
+    filtered_42_b = filter_dataset_by_difficulty(
+        ds,
+        easy_replay_ratio=0.20,
+        dataset_seed=42,
+    )
+    filtered_99 = filter_dataset_by_difficulty(
+        ds,
+        easy_replay_ratio=0.20,
+        dataset_seed=99,
+    )
+    assert list(filtered_42_a["id"]) == list(filtered_42_b["id"])
+    assert list(filtered_42_a["id"]) != list(filtered_99["id"])
+
+    # easy_replay_ratio == 0.0 -> easy_keep == 0 (pure hard set)
+    pure_hard = filter_dataset_by_difficulty(
+        ds,
+        easy_replay_ratio=0.0,
+        dataset_seed=42,
+    )
+    assert len(pure_hard) == 8
+    assert all(r["id"].startswith("hard_") for r in pure_hard)
+
+    # Capped when requested easy_keep exceeds available easy pool (hard=8, r=0.80 -> round(32) -> min(10, 32) = 10)
+    capped_easy = filter_dataset_by_difficulty(
+        ds,
+        easy_replay_ratio=0.80,
+        dataset_seed=42,
+    )
+    assert len(capped_easy) == 18
+
+
+def test_difficulty_filtering_edge_cases_and_ratio_validation(tmp_path: Path) -> None:
+    # Empty easy pool
+    only_hard_ds = Dataset.from_list(
+        [
+            {"id": "h1", "gold_sql": "SELECT DISTINCT country FROM singers;"},
+            {"id": "h2", "gold_sql": "SELECT a.id FROM a JOIN b ON a.id = b.id;"},
+        ]
+    )
+    res_only_hard = filter_dataset_by_difficulty(
+        only_hard_ds,
+        easy_replay_ratio=0.20,
+        dataset_seed=42,
+    )
+    assert len(res_only_hard) == 2
+
+    # Empty hard pool
+    only_easy_ds = Dataset.from_list(
+        [
+            {"id": "e1", "gold_sql": "SELECT name FROM singers;"},
+            {"id": "e2", "gold_sql": "SELECT COUNT(*) FROM singers;"},
+        ]
+    )
+    res_only_easy = filter_dataset_by_difficulty(
+        only_easy_ds,
+        easy_replay_ratio=0.20,
+        dataset_seed=42,
+    )
+    assert len(res_only_easy) == 0
+    assert set(res_only_easy.column_names) == {"id", "gold_sql"}
+
+    # Out-of-range ratios raise ValueError
+    for bad_ratio in (-0.01, 1.0, 1.5, float("nan"), float("inf"), True, "0.2"):
+        with pytest.raises(ValueError, match="easy_replay_ratio"):
+            validate_easy_replay_ratio(bad_ratio)
+        with pytest.raises(ValueError, match="easy_replay_ratio"):
+            filter_dataset_by_difficulty(only_hard_ds, easy_replay_ratio=bad_ratio)  # type: ignore[arg-type]
+
+    # YAML config validation rejects invalid data.easy_replay_ratio
+    bad_cfg = load_training_config(SMOKE_CONFIG_PATH)
+    bad_cfg["data"]["difficulty_filter"] = True
+    bad_cfg["data"]["easy_replay_ratio"] = 1.0
+    bad_yaml = tmp_path / "bad_ratio.yaml"
+    bad_yaml.write_text(yaml.safe_dump(bad_cfg), encoding="utf-8")
+    with pytest.raises(ValueError, match="easy_replay_ratio"):
+        load_training_config(bad_yaml)
+
+
+def test_existing_configs_default_difficulty_filter_disabled_and_optional_dapo_knobs() -> None:
+    for existing_path in (SMOKE_CONFIG_PATH, PILOT_CONFIG_PATH, V1_A100_CONFIG_PATH):
+        cfg = load_training_config(existing_path)
+        assert bool(cfg["data"].get("difficulty_filter", False)) is False
+        assert DEFAULT_EASY_REPLAY_RATIO == pytest.approx(0.20)
+
+    # Explicit None/null in YAML for optional GRPO/DAPO keys is stripped so GRPOConfig keeps its defaults
+    smoke_cfg = load_training_config(SMOKE_CONFIG_PATH)
+    null_knobs_cfg = copy.deepcopy(smoke_cfg)
+    null_knobs_cfg["training"]["loss_type"] = None
+    null_knobs_cfg["training"]["epsilon_high"] = None
+    null_knobs_cfg["training"]["mask_truncated_completions"] = None
+
+    resolved = resolve_effective_training_kwargs(null_knobs_cfg)
+    assert "loss_type" not in resolved
+    assert "epsilon_high" not in resolved
+    assert "mask_truncated_completions" not in resolved
+
+    grpo_default = build_grpo_config(null_knobs_cfg)
+    assert grpo_default.loss_type == "dapo"
+    assert grpo_default.epsilon_high is None
+    assert grpo_default.mask_truncated_completions is False
+
+
+def test_colab_a100_v2_config_isolation_and_dapo_forwarding() -> None:
+    pilot_cfg = load_training_config(PILOT_CONFIG_PATH)
+    v1_cfg = load_training_config(V1_A100_CONFIG_PATH)
+    v2_cfg = load_training_config(V2_A100_CONFIG_PATH)
+
+    # Strict Hub & local output_dir isolation from pilot and v1
+    assert v2_cfg["training"]["output_dir"] == "outputs/colab_a100_v2"
+    assert v2_cfg["training"]["hub_model_id"] == "Seb567YU/sql-r1-qwen3-4b-lora-v2"
+    assert v2_cfg["training"]["output_dir"] not in {
+        pilot_cfg["training"]["output_dir"],
+        v1_cfg["training"]["output_dir"],
+    }
+    assert v2_cfg["training"]["hub_model_id"] not in {
+        pilot_cfg["training"]["hub_model_id"],
+        v1_cfg["training"]["hub_model_id"],
+    }
+
+    # v1 and pilot remain completely untouched
+    assert v1_cfg["training"]["output_dir"] == "outputs/colab_a100"
+    assert v1_cfg["training"]["hub_model_id"] == "Seb567YU/sql-r1-qwen3-4b-lora"
+    assert v1_cfg["training"]["max_completion_length"] == 512
+    assert v1_cfg["training"]["vllm_max_model_length"] == 1536
+    assert v1_cfg["training"]["learning_rate"] == pytest.approx(3.0e-6)
+    assert v1_cfg["training"]["beta"] == pytest.approx(0.02)
+    assert v1_cfg["training"]["max_steps"] == 400
+
+    # v2 data difficulty filter settings
+    assert v2_cfg["data"]["dataset_seed"] == 42
+    assert v2_cfg["data"]["difficulty_filter"] is True
+    assert v2_cfg["data"]["easy_replay_ratio"] == pytest.approx(0.20)
+
+    # v2 training settings & batch divisibility
+    v2_train = v2_cfg["training"]
+    assert validate_batch_divisibility(v2_train) == 16
+    assert v2_train["vllm_max_model_length"] == 2048
+    assert v2_train["max_completion_length"] == 1024
+    assert v2_train["learning_rate"] == pytest.approx(6.0e-6)
+    assert v2_train["beta"] == pytest.approx(0.005)
+    assert v2_train["loss_type"] == "dapo"
+    assert v2_train["epsilon_high"] == pytest.approx(0.28)
+    assert v2_train["mask_truncated_completions"] is True
+    assert v2_train["max_steps"] == 600
+    assert v2_train["temperature"] == pytest.approx(1.0)
+    assert v2_train["top_p"] == pytest.approx(1.0)
+    assert v2_train["top_k"] == 0
+    assert v2_train["per_device_train_batch_size"] == 8
+    assert v2_train["gradient_accumulation_steps"] == 2
+    assert v2_train["num_generations"] == 8
+    assert v2_train["save_steps"] == 50
+    assert v2_train["resume_from_checkpoint"] == "last-checkpoint"
+
+    # Confirm forwarding into trl.GRPOConfig (with CPU override for local instantiation)
+    local_v2 = copy.deepcopy(v2_cfg)
+    local_v2["training"]["use_vllm"] = False
+    local_v2["training"]["use_cpu"] = True
+    local_v2["training"]["bf16"] = False
+
+    grpo_v2 = build_grpo_config(local_v2, env_vars={})
+    assert grpo_v2.loss_type == "dapo"
+    assert grpo_v2.epsilon_high == pytest.approx(0.28)
+    assert grpo_v2.mask_truncated_completions is True
+    assert grpo_v2.beta == pytest.approx(0.005)
+    assert grpo_v2.learning_rate == pytest.approx(6.0e-6)
+    assert grpo_v2.max_completion_length == 1024
+    assert grpo_v2.vllm_max_model_length == 2048
+    assert grpo_v2.gradient_checkpointing is True
+    assert grpo_v2.temperature == pytest.approx(1.0)
+    assert grpo_v2.top_p == pytest.approx(1.0)
+    assert grpo_v2.top_k == 0

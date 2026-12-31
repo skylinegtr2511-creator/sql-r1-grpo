@@ -16,12 +16,15 @@ import pytest
 
 from src.eval_bench import (
     DEFAULT_MAX_MODEL_LEN,
+    DEFAULT_MAX_NEW_TOKENS,
     DEFAULT_TEMPERATURE,
     DEFAULT_TOP_K,
     DEFAULT_TOP_P,
+    build_transformers_generator,
     build_vllm_generator,
     evaluate_examples,
     load_eval_examples,
+    main as eval_main,
     parse_args as parse_eval_args,
     run_benchmark,
 )
@@ -413,6 +416,7 @@ class TestEvalBench:
         assert args.temperature == pytest.approx(DEFAULT_TEMPERATURE)
         assert args.top_p == pytest.approx(DEFAULT_TOP_P)
         assert args.top_k == DEFAULT_TOP_K
+        assert args.max_new_tokens == DEFAULT_MAX_NEW_TOKENS == 512
         assert args.max_model_len == DEFAULT_MAX_MODEL_LEN == 4096
         assert args.backend == "transformers"
         assert args.greedy is False
@@ -427,6 +431,8 @@ class TestEvalBench:
                 str(tmp_path),
                 "--backend",
                 "vllm",
+                "--max-new-tokens",
+                "1024",
                 "--max-model-len",
                 "2048",
                 "--output",
@@ -434,6 +440,7 @@ class TestEvalBench:
             ]
         )
         assert custom_args.backend == "vllm"
+        assert custom_args.max_new_tokens == 1024
         assert custom_args.max_model_len == 2048
 
     def test_vllm_backend_forwards_max_model_len(
@@ -507,6 +514,15 @@ class TestEvalBench:
         assert saved["execution_accuracy"] == pytest.approx(0.5)
         assert saved["syntax_safety_rate"] == pytest.approx(0.75)
         assert saved["format_compliance_rate"] == pytest.approx(0.75)
+        assert saved["total_failures"] == 2
+        assert saved["failure_category_counts"] == {
+            "missing_or_malformed_sql_tag": 0,
+            "unsafe_or_syntax_timeout_error": 1,
+            "result_mismatch_with_format_violation": 0,
+            "result_set_mismatch": 1,
+        }
+        assert saved["truncated_count"] == 0
+        assert saved["truncation_rate"] == 0.0
         assert saved["avg_completion_tokens"] == pytest.approx(11.5)
         assert saved["median_completion_tokens"] == pytest.approx(11.0)
         assert saved["total_seconds"] > 0.0
@@ -519,20 +535,219 @@ class TestEvalBench:
         assert traces[1]["index"] == 3
         assert traces[1]["failure_category"] == "unsafe_or_syntax_timeout_error"
 
-    def test_failure_traces_capped_at_20(
+    def test_failure_traces_capped_at_20_while_failure_counts_cover_full_dataset(
         self,
         spider_eval_env: tuple[Path, Path],
     ) -> None:
         dev_json, db_dir = spider_eval_env
         base_examples = load_eval_examples(dev_json, db_dir=db_dir)
-        repeated_examples = [base_examples[0] for _ in range(25)]
+        # 30 examples total: 3 correct + 27 failures across all 4 categories (exceeding 20-trace cap)
+        repeated_examples = [base_examples[0] for _ in range(30)]
 
-        def _all_wrong_gen(
+        correct_comp = (
+            "<reasoning>Count USA singers.</reasoning>"
+            "<sql>SELECT COUNT(*) FROM singers WHERE country = 'USA';</sql>"
+        )
+        malformed_comp = "<reasoning>Truncated before closing sql tag... <sql>SELECT 1"
+        unsafe_comp = "<reasoning>Bad table</reasoning><sql>SELECT * FROM missing_tbl;</sql>"
+        format_viol_mismatch = "Extra prefix <reasoning>x</reasoning><sql>SELECT 999;</sql>"
+        strict_mismatch = "<reasoning>Wrong count</reasoning><sql>SELECT 999;</sql>"
+
+        planned_completions = (
+            [correct_comp] * 3
+            + [strict_mismatch] * 10
+            + [malformed_comp] * 8
+            + [unsafe_comp] * 5
+            + [format_viol_mismatch] * 4
+        )
+        assert len(planned_completions) == 30
+
+        def _mixed_gen(
             prompts: Sequence[list[dict[str, str]] | str],
-        ) -> list[str]:
-            return ["<reasoning>wrong</reasoning><sql>SELECT 999;</sql>"] * len(prompts)
+        ) -> tuple[list[str], list[int]]:
+            assert len(prompts) == 30
+            # Make the 8 malformed completions hit max_new_tokens=256
+            tok_counts = [
+                256 if comp == malformed_comp else 48 for comp in planned_completions
+            ]
+            return planned_completions, tok_counts
 
-        metrics = evaluate_examples(repeated_examples, generate_fn=_all_wrong_gen)
-        assert metrics["num_samples"] == 25
-        assert metrics["execution_accuracy"] == 0.0
+        metrics = evaluate_examples(
+            repeated_examples,
+            generate_fn=_mixed_gen,
+            max_new_tokens=256,
+        )
+        assert metrics["num_samples"] == 30
+        assert metrics["execution_accuracy"] == pytest.approx(3 / 30)
         assert len(metrics["failure_traces"]) == 20
+        assert metrics["total_failures"] == 27
+        assert sum(metrics["failure_category_counts"].values()) == 27
+        assert metrics["failure_category_counts"] == {
+            "missing_or_malformed_sql_tag": 8,
+            "unsafe_or_syntax_timeout_error": 5,
+            "result_mismatch_with_format_violation": 4,
+            "result_set_mismatch": 10,
+        }
+        assert metrics["truncated_count"] == 8
+        assert metrics["truncation_rate"] == pytest.approx(8 / 30, abs=1e-6)
+
+    def test_truncation_uses_finish_reason_length_when_available(
+        self,
+        spider_eval_env: tuple[Path, Path],
+    ) -> None:
+        dev_json, db_dir = spider_eval_env
+        examples = load_eval_examples(dev_json, db_dir=db_dir)
+        assert len(examples) == 4
+
+        def _gen_with_finish_reasons(
+            prompts: Sequence[list[dict[str, str]] | str],
+        ) -> tuple[list[str], list[int], list[str | None]]:
+            assert len(prompts) == 4
+            comps = [
+                "<reasoning>ok</reasoning><sql>SELECT COUNT(*) FROM singers WHERE country = 'USA';</sql>",
+                "<reasoning>cut off",
+                "<reasoning>stopped exactly on cap</reasoning><sql>SELECT MIN(age) FROM singers;</sql>",
+                "<reasoning>fallback token count cap",
+            ]
+            # Index 1: finish_reason="length" (even if token count < 512) -> truncated
+            # Index 2: finish_reason="stop" (even if token count == 512) -> NOT truncated
+            # Index 3: finish_reason=None and token count >= 512 -> truncated via fallback
+            counts = [40, 510, 512, 512]
+            reasons: list[str | None] = ["stop", "length", "stop", None]
+            return comps, counts, reasons
+
+        metrics = evaluate_examples(
+            examples,
+            generate_fn=_gen_with_finish_reasons,
+            max_new_tokens=512,
+        )
+        assert metrics["truncated_count"] == 2
+        assert metrics["truncation_rate"] == pytest.approx(0.5)
+
+    def test_max_new_tokens_cli_flag_wired_to_vllm_and_transformers_backends(
+        self,
+        tmp_path: Path,
+        spider_eval_env: tuple[Path, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        dev_json, db_dir = spider_eval_env
+
+        # 1. Verify CLI -> run_benchmark -> build_vllm_generator -> SamplingParams(max_tokens=1024)
+        fake_llm_instance = MagicMock()
+        fake_out_entry = MagicMock()
+        fake_out_entry.text = (
+            "<reasoning>Count USA</reasoning>"
+            "<sql>SELECT COUNT(*) FROM singers WHERE country = 'USA';</sql>"
+        )
+        fake_out_entry.token_ids = list(range(1024))
+        fake_out_entry.finish_reason = "length"
+        fake_req_out = MagicMock(outputs=[fake_out_entry])
+        fake_llm_instance.generate.return_value = [fake_req_out]
+
+        fake_llm_cls = MagicMock(return_value=fake_llm_instance)
+        fake_sampling_cls = MagicMock()
+        fake_vllm_mod = MagicMock(LLM=fake_llm_cls, SamplingParams=fake_sampling_cls)
+        monkeypatch.setitem(sys.modules, "vllm", fake_vllm_mod)
+        monkeypatch.setitem(sys.modules, "vllm.lora", MagicMock())
+        monkeypatch.setitem(sys.modules, "vllm.lora.request", MagicMock())
+
+        fake_tok = MagicMock()
+        fake_tok.apply_chat_template.return_value = "rendered prompt"
+
+        vllm_out_path = tmp_path / "eval_vllm_1024.json"
+        with (
+            patch("src.eval_bench.importlib.util.find_spec", return_value=MagicMock()),
+            patch("transformers.AutoTokenizer.from_pretrained", return_value=fake_tok),
+        ):
+            eval_main(
+                [
+                    "--model",
+                    "Qwen/Qwen3-4B-Instruct-2507",
+                    "--data",
+                    str(dev_json),
+                    "--db-dir",
+                    str(db_dir),
+                    "--max-samples",
+                    "1",
+                    "--backend",
+                    "vllm",
+                    "--greedy",
+                    "--max-new-tokens",
+                    "1024",
+                    "--output",
+                    str(vllm_out_path),
+                ]
+            )
+
+        fake_sampling_cls.assert_called_once_with(temperature=0.0, max_tokens=1024)
+        vllm_report = json.loads(vllm_out_path.read_text(encoding="utf-8"))
+        assert vllm_report["generation_config"]["max_new_tokens"] == 1024
+        assert vllm_report["truncated_count"] == 1
+        assert vllm_report["truncation_rate"] == pytest.approx(1.0)
+
+        # 2. Verify CLI -> run_benchmark -> build_transformers_generator -> model.generate(..., max_new_tokens=768)
+        import torch
+
+        fake_tf_tok = MagicMock()
+        fake_tf_tok.pad_token = "<pad>"
+        fake_tf_tok.pad_token_id = 0
+        fake_tf_tok.eos_token = "<eos>"
+        fake_tf_tok.apply_chat_template.return_value = "rendered prompt"
+
+        class _FakeBatchEncoding(dict):  # type: ignore[type-arg]
+            def to(self, _device: Any) -> "_FakeBatchEncoding":
+                return self
+
+        fake_tf_tok.side_effect = lambda texts, **kwargs: _FakeBatchEncoding(
+            input_ids=torch.tensor([[11, 12]] * len(texts), dtype=torch.long)
+        )
+        fake_tf_tok.decode.return_value = (
+            "<reasoning>Count USA</reasoning>"
+            "<sql>SELECT COUNT(*) FROM singers WHERE country = 'USA';</sql>"
+        )
+
+        fake_tf_model = MagicMock()
+        fake_tf_model.device = torch.device("cpu")
+        fake_tf_model.eval.return_value = fake_tf_model
+        # Input width 2 + 768 non-pad generated tokens -> hits max_new_tokens=768
+        fake_tf_model.generate.return_value = torch.tensor(
+            [[11, 12] + [42] * 768], dtype=torch.long
+        )
+
+        tf_out_path = tmp_path / "eval_tf_768.json"
+        with (
+            patch(
+                "transformers.AutoTokenizer.from_pretrained",
+                return_value=fake_tf_tok,
+            ),
+            patch(
+                "transformers.AutoModelForCausalLM.from_pretrained",
+                return_value=fake_tf_model,
+            ),
+        ):
+            eval_main(
+                [
+                    "--model",
+                    "Qwen/Qwen3-4B-Instruct-2507",
+                    "--data",
+                    str(dev_json),
+                    "--db-dir",
+                    str(db_dir),
+                    "--max-samples",
+                    "1",
+                    "--backend",
+                    "transformers",
+                    "--greedy",
+                    "--max-new-tokens",
+                    "768",
+                    "--output",
+                    str(tf_out_path),
+                ]
+            )
+
+        assert fake_tf_model.generate.call_args.kwargs["max_new_tokens"] == 768
+        tf_report = json.loads(tf_out_path.read_text(encoding="utf-8"))
+        assert tf_report["generation_config"]["max_new_tokens"] == 768
+        assert tf_report["truncated_count"] == 1
+        assert tf_report["truncation_rate"] == pytest.approx(1.0)
+        assert callable(build_transformers_generator)

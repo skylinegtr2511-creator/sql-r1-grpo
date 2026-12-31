@@ -15,6 +15,7 @@ from src.data import (
     extract_schema_from_sqlite,
     format_spider_example,
     format_spider_prompt,
+    is_hard_sql,
     load_hf_env,
     load_schemas_from_tables_json,
     pull_dataset_from_hub,
@@ -144,3 +145,68 @@ def test_hf_env_and_push_pull_helpers(
             split="train",
             token="hf_test_dummy_token",
         )
+
+
+@pytest.mark.parametrize(
+    "hard_sql",
+    [
+        # JOINs (any join type)
+        "SELECT e.name, d.dept_name FROM employees e JOIN departments d ON e.dept_id = d.id;",
+        "SELECT a.id FROM a LEFT OUTER JOIN b ON a.id = b.a_id;",
+        "SELECT * FROM t1 CROSS JOIN t2;",
+        # Nested subqueries (>1 SELECT)
+        "SELECT name FROM singers WHERE age > (SELECT AVG(age) FROM singers);",
+        "WITH usa AS (SELECT id FROM singers WHERE country = 'USA') SELECT id FROM usa;",
+        # GROUP BY and HAVING
+        "SELECT country, COUNT(*) FROM singers GROUP BY country;",
+        "SELECT country FROM singers GROUP BY country HAVING COUNT(*) > 2;",
+        # Set operations (INTERSECT, EXCEPT, UNION)
+        "SELECT name FROM singers WHERE age > 30 INTERSECT SELECT name FROM singers WHERE country = 'USA';",
+        "SELECT id FROM stadium EXCEPT SELECT stadium_id FROM concert;",
+        "SELECT name FROM t1 UNION SELECT name FROM t2;",
+        "SELECT name FROM t1 UNION ALL SELECT name FROM t2;",
+        # DISTINCT
+        "SELECT DISTINCT country FROM singers;",
+        # Compound WHERE (AND / OR)
+        "SELECT name FROM singers WHERE country = 'USA' AND age >= 25;",
+        "SELECT name FROM singers WHERE country = 'USA' OR country = 'UK';",
+        # Aggregate combined with ORDER BY, WHERE, or LIMIT
+        "SELECT COUNT(*) FROM singers WHERE country = 'USA';",
+        "SELECT AVG(age) FROM singers ORDER BY age DESC;",
+        "SELECT SUM(budget) FROM departments LIMIT 1;",
+        "SELECT MIN(salary), MAX(salary) FROM employees WHERE dept_id = 2 LIMIT 1;",
+    ],
+)
+def test_is_hard_sql_identifies_structurally_nontrivial_queries(hard_sql: str) -> None:
+    assert is_hard_sql(hard_sql) is True
+    assert is_hard_sql(hard_sql.lower()) is True
+
+
+@pytest.mark.parametrize(
+    "easy_sql",
+    [
+        "",
+        "   ",
+        "SELECT * FROM singers;",
+        "SELECT name, country FROM singers;",
+        "SELECT name FROM singers WHERE country = 'USA';",
+        "SELECT name FROM singers ORDER BY age DESC;",
+        "SELECT name FROM singers ORDER BY age DESC LIMIT 5;",
+        # Bare single-table aggregate without WHERE / ORDER BY / LIMIT
+        "SELECT COUNT(*) FROM singers;",
+        "SELECT MAX(age) FROM singers;",
+        # Column identifiers containing keyword substrings
+        "SELECT join_date, distinct_flag, union_member, count FROM stats WHERE order_id = 1;",
+        # Hard keywords hidden inside single-quoted string literals (including escaped quotes)
+        "SELECT name FROM singers WHERE note = 'JOIN GROUP BY HAVING DISTINCT INTERSECT EXCEPT UNION';",
+        "SELECT name FROM singers WHERE note = 'It''s a SELECT * FROM t WHERE a = 1 AND b = 2';",
+        "SELECT name FROM singers WHERE note = 'hello -- not a comment' ;",
+        # Hard keywords hidden inside single-line and multi-line SQL comments
+        "-- JOIN departments GROUP BY id HAVING COUNT(*) > 1\nSELECT name FROM singers WHERE id = 1;",
+        "SELECT /* DISTINCT UNION INTERSECT SELECT * FROM other AND x = 1 */ name FROM singers;",
+    ],
+)
+def test_is_hard_sql_rejects_simple_queries_and_keywords_in_literals_or_comments(
+    easy_sql: str,
+) -> None:
+    assert is_hard_sql(easy_sql) is False

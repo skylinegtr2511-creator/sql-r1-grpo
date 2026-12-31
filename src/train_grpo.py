@@ -8,8 +8,10 @@ import functools
 import importlib.util
 import json
 import logging
+import math
 import os
 from pathlib import Path
+import random
 import sqlite3
 from typing import Any
 
@@ -27,6 +29,7 @@ from src.data import (
     extract_schema_from_sqlite,
     format_spider_dataset,
     format_spider_example,
+    is_hard_sql,
     load_schemas_from_tables_json,
     pull_dataset_from_hub,
 )
@@ -41,6 +44,13 @@ from src.rewards import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_DATASET_SEED: int = 42
+DEFAULT_EASY_REPLAY_RATIO: float = 0.20
+
+_OPTIONAL_GRPO_DAPO_KEYS: tuple[str, ...] = (
+    "loss_type",
+    "epsilon_high",
+    "mask_truncated_completions",
+)
 
 _REMOVED_TRAINING_ARGS: frozenset[str] = frozenset(
     {
@@ -105,6 +115,12 @@ def load_training_config(config_path: Path | str) -> dict[str, Any]:
         raise ValueError(
             f"Unknown `GRPOConfig` fields in `training` section of {path}: {joined_unknown}"
         )
+
+    data_section = cfg["data"]
+    if not isinstance(data_section, Mapping):
+        raise ValueError("`data` section in YAML must be a mapping.")
+    if "easy_replay_ratio" in data_section and data_section["easy_replay_ratio"] is not None:
+        validate_easy_replay_ratio(data_section["easy_replay_ratio"])
 
     return cfg
 
@@ -294,6 +310,82 @@ def shuffle_training_dataset(
     if dataset_seed is None:
         return dataset
     return dataset.shuffle(seed=int(dataset_seed))
+
+
+def validate_easy_replay_ratio(easy_replay_ratio: Any) -> float:
+    """Validate that `easy_replay_ratio` is a finite float in `[0.0, 1.0)`."""
+    if isinstance(easy_replay_ratio, bool) or not isinstance(
+        easy_replay_ratio, (int, float)
+    ):
+        raise ValueError(
+            f"`easy_replay_ratio` must be a float in [0.0, 1.0), got {easy_replay_ratio!r}."
+        )
+    ratio = float(easy_replay_ratio)
+    if math.isnan(ratio) or math.isinf(ratio) or ratio < 0.0 or ratio >= 1.0:
+        raise ValueError(
+            f"`easy_replay_ratio` must satisfy 0.0 <= easy_replay_ratio < 1.0, got {easy_replay_ratio!r}."
+        )
+    return ratio
+
+
+def _extract_row_gold_sql(row: Mapping[str, Any]) -> str:
+    """Extract gold SQL string from a dataset row (`gold_sql`, `query`, or string `sql`)."""
+    raw_sql = row.get("sql")
+    sql_str_fallback = raw_sql if isinstance(raw_sql, str) else ""
+    return str(row.get("gold_sql") or row.get("query") or sql_str_fallback or "").strip()
+
+
+def filter_dataset_by_difficulty(
+    dataset: Dataset,
+    easy_replay_ratio: float = DEFAULT_EASY_REPLAY_RATIO,
+    dataset_seed: int | None = DEFAULT_DATASET_SEED,
+) -> Dataset:
+    """Keep all structurally hard SQL queries plus a deterministic replay fraction of easy queries."""
+    ratio = validate_easy_replay_ratio(easy_replay_ratio)
+    total_after_length_filter = len(dataset)
+
+    hard_indices: list[int] = []
+    easy_indices: list[int] = []
+    for idx, row in enumerate(dataset):
+        if is_hard_sql(_extract_row_gold_sql(row)):
+            hard_indices.append(idx)
+        else:
+            easy_indices.append(idx)
+
+    hard_count = len(hard_indices)
+    easy_total = len(easy_indices)
+
+    if ratio == 0.0:
+        easy_keep = 0
+    else:
+        easy_keep = min(
+            easy_total,
+            round(hard_count * ratio / (1.0 - ratio)),
+        )
+
+    rng_seed = DEFAULT_DATASET_SEED if dataset_seed is None else int(dataset_seed)
+    rng = random.Random(rng_seed)
+    sampled_easy_indices = rng.sample(easy_indices, easy_keep) if easy_keep > 0 else []
+
+    combined_indices = hard_indices + sampled_easy_indices
+    filtered = dataset.select(combined_indices)
+    if dataset_seed is not None and len(filtered) > 0:
+        filtered = shuffle_training_dataset(filtered, dataset_seed=dataset_seed)
+
+    final_dataset_size = len(filtered)
+    logger.info(
+        "SQL difficulty filter applied (easy_replay_ratio=%.3f, seed=%s): "
+        "total_after_length_filter=%d, hard_count=%d, easy_total=%d, "
+        "easy_kept=%d, final_dataset_size=%d",
+        ratio,
+        dataset_seed,
+        total_after_length_filter,
+        hard_count,
+        easy_total,
+        easy_keep,
+        final_dataset_size,
+    )
+    return filtered
 
 
 def load_configured_dataset(
@@ -490,6 +582,22 @@ def resolve_effective_training_kwargs(
     validate_batch_divisibility(training_dict)
     training_dict["output_dir"] = str(Path(training_dict["output_dir"]))
 
+    # Forward optional GRPO/DAPO knobs only when explicitly set (not None) in YAML
+    for optional_key in _OPTIONAL_GRPO_DAPO_KEYS:
+        if optional_key in training_dict and training_dict[optional_key] is None:
+            training_dict.pop(optional_key, None)
+    if "loss_type" in training_dict:
+        training_dict["loss_type"] = str(training_dict["loss_type"])
+    if "epsilon_high" in training_dict:
+        training_dict["epsilon_high"] = float(training_dict["epsilon_high"])
+    if "mask_truncated_completions" in training_dict:
+        raw_mask = training_dict["mask_truncated_completions"]
+        if not isinstance(raw_mask, bool):
+            raise ValueError(
+                f"`training.mask_truncated_completions` must be a boolean, got {raw_mask!r}."
+            )
+        training_dict["mask_truncated_completions"] = raw_mask
+
     model_init_kwargs = cfg.get("model_init_kwargs")
     if model_init_kwargs is not None:
         training_dict["model_init_kwargs"] = dict(model_init_kwargs)
@@ -675,6 +783,22 @@ def run_training(config_path: Path | str) -> None:
         max_prompt_tokens=max_prompt_tokens,
     )
     dataset_seed = resolve_dataset_seed(cfg)
+    if bool(cfg["data"].get("difficulty_filter", False)):
+        raw_ratio = cfg["data"].get("easy_replay_ratio")
+        easy_replay_ratio = (
+            DEFAULT_EASY_REPLAY_RATIO
+            if raw_ratio is None
+            else validate_easy_replay_ratio(raw_ratio)
+        )
+        train_dataset = filter_dataset_by_difficulty(
+            dataset=train_dataset,
+            easy_replay_ratio=easy_replay_ratio,
+            dataset_seed=dataset_seed,
+        )
+        if len(train_dataset) == 0:
+            raise ValueError(
+                "SQL difficulty filter produced an empty training dataset."
+            )
     if dataset_seed is not None:
         logger.info(
             "Shuffling filtered training dataset with dataset_seed=%d.",

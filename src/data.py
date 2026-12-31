@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +37,61 @@ _SPIDER_TYPE_MAP: Mapping[str, str] = {
     "boolean": "INTEGER",
     "others": "TEXT",
 }
+
+_SQL_COMMENT_OR_SINGLE_QUOTE_RE: re.Pattern[str] = re.compile(
+    r"""
+    '(?:''|\\'|[^'])*'   |  # single-quoted string literal (handles '' and \' escapes)
+    --[^\r\n]*           |  # single-line SQL comment
+    /\*[\s\S]*?\*/          # multi-line SQL block comment
+    """,
+    re.VERBOSE,
+)
+_SELECT_KW_RE: re.Pattern[str] = re.compile(r"\bSELECT\b")
+_HARD_STRUCTURAL_KW_RE: re.Pattern[str] = re.compile(
+    r"\bJOIN\b|\bGROUP\s+BY\b|\bHAVING\b|\bINTERSECT\b|\bEXCEPT\b|\bUNION\b|\bDISTINCT\b"
+)
+_AGGREGATE_FN_RE: re.Pattern[str] = re.compile(
+    r"\b(?:COUNT|SUM|AVG|MIN|MAX)\s*\("
+)
+_ORDER_WHERE_LIMIT_RE: re.Pattern[str] = re.compile(
+    r"\bORDER\s+BY\b|\bWHERE\b|\bLIMIT\b"
+)
+_WHERE_CLAUSE_TAIL_RE: re.Pattern[str] = re.compile(
+    r"\bWHERE\b([\s\S]*?)(?:\bORDER\s+BY\b|\bLIMIT\b|;|$)"
+)
+_COMPOUND_BOOL_RE: re.Pattern[str] = re.compile(r"\b(?:AND|OR)\b")
+
+
+def is_hard_sql(sql: str) -> bool:
+    """Classify whether `sql` is structurally non-trivial after stripping comments and string literals."""
+    if not isinstance(sql, str) or not sql.strip():
+        return False
+
+    cleaned = _SQL_COMMENT_OR_SINGLE_QUOTE_RE.sub(" ", sql).upper()
+    if not cleaned.strip():
+        return False
+
+    # 1. Nested subquery (more than one SELECT keyword)
+    if len(_SELECT_KW_RE.findall(cleaned)) > 1:
+        return True
+
+    # 2. JOIN, GROUP BY, HAVING, INTERSECT/EXCEPT/UNION, or DISTINCT
+    if _HARD_STRUCTURAL_KW_RE.search(cleaned) is not None:
+        return True
+
+    # 3. Aggregate function combined with ORDER BY or WHERE/LIMIT
+    if (
+        _AGGREGATE_FN_RE.search(cleaned) is not None
+        and _ORDER_WHERE_LIMIT_RE.search(cleaned) is not None
+    ):
+        return True
+
+    # 4. Compound WHERE clause containing AND / OR
+    for where_match in _WHERE_CLAUSE_TAIL_RE.finditer(cleaned):
+        if _COMPOUND_BOOL_RE.search(where_match.group(1)) is not None:
+            return True
+
+    return False
 
 
 def load_hf_env(env_path: Path | str | None = None) -> dict[str, str | None]:
