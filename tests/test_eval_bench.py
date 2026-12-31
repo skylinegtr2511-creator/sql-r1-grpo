@@ -15,17 +15,21 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.eval_bench import (
+    DEFAULT_MAX_MODEL_LEN,
     DEFAULT_TEMPERATURE,
     DEFAULT_TOP_K,
     DEFAULT_TOP_P,
+    build_vllm_generator,
     evaluate_examples,
     load_eval_examples,
     parse_args as parse_eval_args,
     run_benchmark,
 )
 from src.train_grpo import (
+    build_grpo_config,
     build_lora_config,
     load_training_config,
+    resolve_dataset_seed,
     resolve_effective_training_kwargs,
     resolve_resume_checkpoint,
     validate_batch_divisibility,
@@ -98,10 +102,16 @@ class TestColabConfigsAndResume:
     """Validate `colab_pilot.yaml`, `colab_a100.yaml`, `wandb` fallback, and Hub checkpoint resume."""
 
     @pytest.mark.parametrize(
-        ("config_path", "expected_steps", "expected_num_gen", "expected_save_steps"),
+        (
+            "config_path",
+            "expected_steps",
+            "expected_num_gen",
+            "expected_save_steps",
+            "expected_lr",
+        ),
         [
-            (PILOT_CONFIG_PATH, 50, 4, 25),
-            (FULL_CONFIG_PATH, 400, 8, 50),
+            (PILOT_CONFIG_PATH, 50, 4, 25, 5.0e-6),
+            (FULL_CONFIG_PATH, 400, 8, 50, 3.0e-6),
         ],
     )
     def test_colab_configs_load_and_pass_divisibility(
@@ -110,11 +120,14 @@ class TestColabConfigsAndResume:
         expected_steps: int,
         expected_num_gen: int,
         expected_save_steps: int,
+        expected_lr: float,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         cfg = load_training_config(config_path)
         assert cfg["model_name"] == "Qwen/Qwen3-4B-Instruct-2507"
         assert cfg["data"]["max_prompt_tokens"] == 1024
+        assert cfg["data"]["dataset_seed"] == 42
+        assert resolve_dataset_seed(cfg) == 42
 
         lora_cfg = build_lora_config(cfg["lora"])
         assert lora_cfg.r == 16
@@ -132,11 +145,29 @@ class TestColabConfigsAndResume:
         assert train_cfg["max_steps"] == expected_steps
         assert train_cfg["num_generations"] == expected_num_gen
         assert train_cfg["max_completion_length"] == 512
+        assert train_cfg["temperature"] == pytest.approx(1.0)
+        assert train_cfg["top_p"] == pytest.approx(1.0)
+        assert train_cfg["top_k"] == 0
+        assert train_cfg["learning_rate"] == pytest.approx(expected_lr)
+        assert train_cfg["beta"] == pytest.approx(0.02)
         assert train_cfg["logging_steps"] == 5
         assert train_cfg["save_steps"] == expected_save_steps
         assert train_cfg["push_to_hub"] is True
         assert train_cfg["hub_strategy"] == "checkpoint"
         assert train_cfg["hub_private_repo"] is True
+
+        # Verify GRPOConfig receives the exact anti-collapse sampling & optimizer settings
+        local_check_cfg = copy.deepcopy(cfg)
+        local_check_cfg["training"]["use_vllm"] = False
+        local_check_cfg["training"]["use_cpu"] = True
+        local_check_cfg["training"]["bf16"] = False
+        grpo_obj = build_grpo_config(local_check_cfg, env_vars={})
+        assert grpo_obj.temperature == pytest.approx(1.0)
+        assert grpo_obj.top_p == pytest.approx(1.0)
+        assert grpo_obj.top_k == 0
+        assert grpo_obj.learning_rate == pytest.approx(expected_lr)
+        assert grpo_obj.beta == pytest.approx(0.02)
+        assert grpo_obj.gradient_checkpointing is True
 
         eff_batch = validate_batch_divisibility(train_cfg)
         assert eff_batch % expected_num_gen == 0
@@ -318,13 +349,14 @@ class TestColabNotebookStructure:
         ):
             assert pkg_token in cell_2_src
 
-        # Cell 4 (index 3) runs eval_bench via subprocess.run(..., check=True), does not pass unsupported
-        # --max-model-len yet, creates repo, and uploads eval/eval_base.json under repo_type="model"
+        # Cell 4 (index 3) runs eval_bench via subprocess.run(..., check=True) with --max-model-len 4096,
+        # creates repo, and uploads eval/eval_base.json under repo_type="model"
         cell_4_src = cell_sources[3]
         assert "subprocess.run(" in cell_4_src
         assert "check=True" in cell_4_src
         assert "!python" not in cell_4_src
-        assert '"--max-model-len"' not in cell_4_src
+        assert '"--max-model-len"' in cell_4_src
+        assert '"4096"' in cell_4_src
         assert "create_repo(" in cell_4_src
         assert "exist_ok=True" in cell_4_src
         assert "HfApi" in cell_4_src
@@ -334,14 +366,15 @@ class TestColabNotebookStructure:
         assert "FileNotFoundError" in cell_4_src
 
         # Cell 6 (index 5) uses RUN_FULL_TRAINING / RUN_POST_EVAL flags, subprocess.run(..., check=True),
-        # explicit skip/error prints, and uploads eval/eval_grpo.json under repo_type="model"
+        # passes --max-model-len 4096, prints explicit skip/errors, and uploads eval/eval_grpo.json
         cell_6_src = cell_sources[5]
         assert "RUN_FULL_TRAINING = True" in cell_6_src
         assert "RUN_POST_EVAL = True" in cell_6_src
         assert "# !python" not in cell_6_src
         assert cell_6_src.count("subprocess.run(") == 2
         assert cell_6_src.count("check=True") == 2
-        assert '"--max-model-len"' not in cell_6_src
+        assert '"--max-model-len"' in cell_6_src
+        assert '"4096"' in cell_6_src
         assert "create_repo(" in cell_6_src
         assert "exist_ok=True" in cell_6_src
         assert "HfApi" in cell_6_src
@@ -380,8 +413,57 @@ class TestEvalBench:
         assert args.temperature == pytest.approx(DEFAULT_TEMPERATURE)
         assert args.top_p == pytest.approx(DEFAULT_TOP_P)
         assert args.top_k == DEFAULT_TOP_K
+        assert args.max_model_len == DEFAULT_MAX_MODEL_LEN == 4096
         assert args.backend == "transformers"
         assert args.greedy is False
+
+        custom_args = parse_eval_args(
+            [
+                "--model",
+                "Qwen/Qwen3-4B-Instruct-2507",
+                "--data",
+                "spider_data/dev.json",
+                "--db-dir",
+                str(tmp_path),
+                "--backend",
+                "vllm",
+                "--max-model-len",
+                "2048",
+                "--output",
+                str(tmp_path / "out.json"),
+            ]
+        )
+        assert custom_args.backend == "vllm"
+        assert custom_args.max_model_len == 2048
+
+    def test_vllm_backend_forwards_max_model_len(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fake_llm_cls = MagicMock()
+        fake_sampling_cls = MagicMock()
+        fake_lora_req_cls = MagicMock()
+
+        fake_vllm_mod = MagicMock(LLM=fake_llm_cls, SamplingParams=fake_sampling_cls)
+        fake_vllm_lora_mod = MagicMock()
+        fake_vllm_lora_req_mod = MagicMock(LoRARequest=fake_lora_req_cls)
+
+        monkeypatch.setitem(sys.modules, "vllm", fake_vllm_mod)
+        monkeypatch.setitem(sys.modules, "vllm.lora", fake_vllm_lora_mod)
+        monkeypatch.setitem(sys.modules, "vllm.lora.request", fake_vllm_lora_req_mod)
+
+        with (
+            patch("src.eval_bench.importlib.util.find_spec", return_value=MagicMock()),
+            patch("transformers.AutoTokenizer.from_pretrained", return_value=MagicMock()),
+        ):
+            build_vllm_generator(
+                model_name_or_path="Qwen/Qwen3-4B-Instruct-2507",
+                temperature=0.0,
+                max_model_len=4096,
+            )
+
+        fake_llm_cls.assert_called_once()
+        assert fake_llm_cls.call_args.kwargs["max_model_len"] == 4096
 
     def test_eval_bench_aggregation_and_json_export(
         self,

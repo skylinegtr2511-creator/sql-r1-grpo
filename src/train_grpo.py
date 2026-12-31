@@ -40,6 +40,8 @@ from src.rewards import (
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_DATASET_SEED: int = 42
+
 _REMOVED_TRAINING_ARGS: frozenset[str] = frozenset(
     {
         "warmup_ratio",
@@ -258,6 +260,42 @@ def build_synthetic_smoke_dataset(base_dir: Path | str) -> tuple[Dataset, Path]:
     return Dataset.from_list(formatted_rows), db_path
 
 
+def strip_spider_sql_ast(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Strip nested Spider `sql` AST dicts before `Dataset.from_list` to avoid PyArrow `ArrowInvalid`."""
+    cleaned: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        if isinstance(item.get("sql"), Mapping):
+            item.pop("sql", None)
+        cleaned.append(item)
+    return cleaned
+
+
+def resolve_dataset_seed(
+    cfg: Mapping[str, Any],
+    default: int | None = DEFAULT_DATASET_SEED,
+) -> int | None:
+    """Resolve optional `dataset_seed` from `data.dataset_seed` (or top-level `dataset_seed`)."""
+    data_cfg = cfg.get("data")
+    if isinstance(data_cfg, Mapping) and "dataset_seed" in data_cfg:
+        raw_seed = data_cfg["dataset_seed"]
+        return int(raw_seed) if raw_seed is not None else None
+    if "dataset_seed" in cfg:
+        raw_seed = cfg["dataset_seed"]
+        return int(raw_seed) if raw_seed is not None else None
+    return default
+
+
+def shuffle_training_dataset(
+    dataset: Dataset,
+    dataset_seed: int | None,
+) -> Dataset:
+    """Deterministically shuffle filtered training prompts so Spider databases do not cluster in batches."""
+    if dataset_seed is None:
+        return dataset
+    return dataset.shuffle(seed=int(dataset_seed))
+
+
 def load_configured_dataset(
     cfg: Mapping[str, Any],
     env_vars: Mapping[str, str | None],
@@ -292,7 +330,7 @@ def load_configured_dataset(
         dataset = loaded[split] if isinstance(loaded, DatasetDict) else loaded
     elif spider_json_path is not None and spider_json_path.is_file() and not repo_id:
         raw_rows = json.loads(spider_json_path.read_text(encoding="utf-8"))
-        dataset = Dataset.from_list(list(raw_rows))
+        dataset = Dataset.from_list(strip_spider_sql_ast(raw_rows))
     elif repo_id:
         try:
             pulled = pull_dataset_from_hub(
@@ -310,12 +348,12 @@ def load_configured_dataset(
                     spider_json_path,
                 )
                 raw_rows = json.loads(spider_json_path.read_text(encoding="utf-8"))
-                dataset = Dataset.from_list(list(raw_rows))
+                dataset = Dataset.from_list(strip_spider_sql_ast(raw_rows))
             else:
                 raise
     elif spider_json_path is not None and spider_json_path.is_file():
         raw_rows = json.loads(spider_json_path.read_text(encoding="utf-8"))
-        dataset = Dataset.from_list(list(raw_rows))
+        dataset = Dataset.from_list(strip_spider_sql_ast(raw_rows))
     else:
         raise ValueError(
             "No dataset source available. Configure `HF_DATASET_REPO` / `data.dataset_repo`, "
@@ -636,6 +674,15 @@ def run_training(config_path: Path | str) -> None:
         tokenizer=tokenizer,
         max_prompt_tokens=max_prompt_tokens,
     )
+    dataset_seed = resolve_dataset_seed(cfg)
+    if dataset_seed is not None:
+        logger.info(
+            "Shuffling filtered training dataset with dataset_seed=%d.",
+            dataset_seed,
+        )
+        train_dataset = shuffle_training_dataset(
+            train_dataset, dataset_seed=dataset_seed
+        )
 
     sql_timeout = float(
         cfg["data"].get("sql_timeout_seconds", DEFAULT_SQL_TIMEOUT_SECONDS)

@@ -23,9 +23,9 @@ from src.data import (
 from src.rewards import (
     DEFAULT_SQL_TIMEOUT_SECONDS,
     compute_execution_accuracy_reward,
-    compute_format_reward,
     compute_safety_syntax_reward,
     extract_sql,
+    parse_strict_completion,
     resolve_db_path,
 )
 
@@ -36,6 +36,7 @@ DEFAULT_TEMPERATURE: float = 0.7
 DEFAULT_TOP_P: float = 0.8
 DEFAULT_TOP_K: int = 20
 DEFAULT_MAX_NEW_TOKENS: int = 512
+DEFAULT_MAX_MODEL_LEN: int = 4096
 DEFAULT_BATCH_SIZE: int = 8
 MAX_FAILURE_TRACES: int = 20
 
@@ -194,7 +195,7 @@ def evaluate_examples(
         db_path = Path(str(example["db_path"]))
         gold_sql = str(example["gold_sql"])
 
-        format_ok = compute_format_reward(completion) > 0.0
+        format_ok = parse_strict_completion(completion) is not None
         safety_ok = (
             compute_safety_syntax_reward(
                 completion, db_path=db_path, timeout=sql_timeout
@@ -368,6 +369,7 @@ def build_vllm_generator(
     top_p: float = DEFAULT_TOP_P,
     top_k: int = DEFAULT_TOP_K,
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    max_model_len: int = DEFAULT_MAX_MODEL_LEN,
     gpu_memory_utilization: float = 0.85,
     hf_token: str | None = None,
 ) -> GenerateFn:
@@ -400,6 +402,7 @@ def build_vllm_generator(
         model=model_name_or_path,
         dtype="bfloat16",
         gpu_memory_utilization=gpu_memory_utilization,
+        max_model_len=max_model_len,
         enable_lora=bool(resolved_adapter_dir),
         max_lora_rank=64,
     )
@@ -452,6 +455,7 @@ def run_benchmark(
     top_k: int = DEFAULT_TOP_K,
     greedy: bool = False,
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    max_model_len: int = DEFAULT_MAX_MODEL_LEN,
     batch_size: int = DEFAULT_BATCH_SIZE,
     tables_json: Path | str | None = None,
     split: str = "validation",
@@ -481,6 +485,7 @@ def run_benchmark(
                 top_p=top_p,
                 top_k=top_k,
                 max_new_tokens=max_new_tokens,
+                max_model_len=max_model_len,
                 hf_token=hf_token,
             )
         elif backend == "transformers":
@@ -504,18 +509,22 @@ def run_benchmark(
         generate_fn=generate_fn,
         sql_timeout=sql_timeout,
     )
+    gen_config: dict[str, Any] = {
+        "temperature": effective_temp,
+        "top_p": 1.0 if effective_temp == 0.0 else top_p,
+        "top_k": -1 if effective_temp == 0.0 else top_k,
+        "greedy": effective_temp == 0.0,
+        "max_new_tokens": max_new_tokens,
+    }
+    if backend == "vllm":
+        gen_config["max_model_len"] = max_model_len
+
     report: dict[str, Any] = {
         "model": model,
         "adapter": adapter,
         "backend": backend,
         "data": str(data),
-        "generation_config": {
-            "temperature": effective_temp,
-            "top_p": 1.0 if effective_temp == 0.0 else top_p,
-            "top_k": -1 if effective_temp == 0.0 else top_k,
-            "greedy": effective_temp == 0.0,
-            "max_new_tokens": max_new_tokens,
-        },
+        "generation_config": gen_config,
         **metrics,
     }
 
@@ -619,6 +628,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Maximum generated completion tokens per example.",
     )
     parser.add_argument(
+        "--max-model-len",
+        type=int,
+        default=DEFAULT_MAX_MODEL_LEN,
+        help="Maximum context length passed to `vllm.LLM(max_model_len=...)` (ignored for transformers).",
+    )
+    parser.add_argument(
         "--batch-size",
         type=int,
         default=DEFAULT_BATCH_SIZE,
@@ -660,6 +675,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         top_k=args.top_k,
         greedy=args.greedy,
         max_new_tokens=args.max_new_tokens,
+        max_model_len=args.max_model_len,
         batch_size=args.batch_size,
         split=args.split,
         sql_timeout=args.sql_timeout,

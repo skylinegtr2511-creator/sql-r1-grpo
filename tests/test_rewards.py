@@ -13,6 +13,9 @@ from src.rewards import (
     DEFAULT_SQL_TIMEOUT_SECONDS,
     EXECUTION_ACCURACY_REWARD,
     FORMAT_REWARD,
+    FORMAT_SQL_REWARD,
+    FORMAT_STRICT_BONUS,
+    FORMAT_THINK_REWARD,
     SAFETY_SYNTAX_REWARD,
     SQLTimeoutError,
     UnsafeSQLError,
@@ -105,34 +108,79 @@ class TestCompletionParsingAndFormatReward:
     def test_chat_message_completion_awards_0_2(self) -> None:
         msg = [{"role": "assistant", "content": "<think>Step 1</think><sql>SELECT 1;</sql>"}]
         assert compute_format_reward(msg) == pytest.approx(0.2)
+        assert FORMAT_THINK_REWARD + FORMAT_SQL_REWARD + FORMAT_STRICT_BONUS == pytest.approx(
+            FORMAT_REWARD
+        )
 
     @pytest.mark.parametrize(
-        "bad_completion",
+        ("partial_completion", "expected_reward"),
         [
-            "",
-            "SELECT * FROM employees;",
-            "<sql>SELECT * FROM employees;</sql>",
-            "<think>Only thinking</think>",
-            "<sql>SELECT 1;</sql><think>Reversed order</think>",
-            "<think>   </think><sql>SELECT 1;</sql>",
-            "<think>Valid thought</think><sql>   \n  </sql>",
-            "Prefix text <think>thought</think><sql>SELECT 1;</sql>",
-            "<think>thought</think> middle text <sql>SELECT 1;</sql>",
-            "<think>thought</think><sql>SELECT 1;</sql> trailing text",
-            "<think>first</think><think>second</think><sql>SELECT 1;</sql>",
-            "<think>thought</think><sql>SELECT 1;</sql><sql>SELECT 2;</sql>",
-            "<think>nested <sql>tag</sql></think><sql>SELECT 1;</sql>",
+            ("<sql>SELECT * FROM employees;</sql>", 0.05),
+            ("<think>Only thinking</think>", 0.05),
+            ("<think>   </think><sql>SELECT 1;</sql>", 0.05),
+            ("<think>Valid thought</think><sql>   \n  </sql>", 0.05),
+            ("<think>nested <sql>SELECT 1;</sql></think>", 0.05),
+            ("<sql>SELECT 1;</sql><think>Reversed order</think>", 0.10),
+            ("Prefix text <think>thought</think><sql>SELECT 1;</sql>", 0.10),
+            ("<think>thought</think> middle text <sql>SELECT 1;</sql>", 0.10),
+            ("<think>thought</think><sql>SELECT 1;</sql> trailing text", 0.10),
+            ("<think>first</think><think>second</think><sql>SELECT 1;</sql>", 0.10),
+            ("<think>thought</think><sql>SELECT 1;</sql><sql>SELECT 2;</sql>", 0.10),
+            ("<think>nested <sql>tag</sql></think><sql>SELECT 1;</sql>", 0.05),
         ],
     )
-    def test_malformed_format_returns_zero(self, bad_completion: str) -> None:
-        assert parse_strict_completion(bad_completion) is None
-        assert compute_format_reward(bad_completion) == 0.0
+    def test_graduated_partial_format_reward(
+        self,
+        partial_completion: str,
+        expected_reward: float,
+    ) -> None:
+        assert parse_strict_completion(partial_completion) is None
+        assert compute_format_reward(partial_completion) == pytest.approx(expected_reward)
+
+    @pytest.mark.parametrize(
+        "zero_completion",
+        [
+            "",
+            "   \n\t  ",
+            "SELECT * FROM employees;",
+            "```sql\nSELECT * FROM employees;\n```",
+            "<think>   </think>",
+            "<sql>   \n  </sql>",
+            "<think>   </think><sql>   \n  </sql>",
+        ],
+    )
+    def test_empty_or_bare_sql_format_returns_zero(self, zero_completion: str) -> None:
+        assert parse_strict_completion(zero_completion) is None
+        assert compute_format_reward(zero_completion) == 0.0
 
     def test_extract_sql_handles_partial_and_invalid_tags(self) -> None:
         assert extract_sql("<sql> SELECT id FROM employees; </sql>") == "SELECT id FROM employees;"
         assert extract_sql("<sql>   </sql>") is None
         assert extract_sql("<sql>SELECT 1</sql><sql>SELECT 2</sql>") is None
+        assert extract_sql("<sql>SELECT 1;</sql> <sql>unclosed") is None
+        assert extract_sql("<sql>unclosed SELECT 1;") is None
+        assert extract_sql("```sql\nSELECT id FROM employees;\n```") is None
         assert extract_sql("SELECT id FROM employees;") is None
+
+    @pytest.mark.parametrize(
+        "bare_or_untagged_sql",
+        [
+            "SELECT COUNT(*) FROM departments;",
+            "```sql\nSELECT COUNT(*) FROM departments;\n```",
+            "<think>Count departments without sql tags.</think>\nSELECT COUNT(*) FROM departments;",
+            "<sql>SELECT COUNT(*) FROM departments;",
+            "SELECT COUNT(*) FROM departments;</sql>",
+        ],
+    )
+    def test_bare_sql_cannot_collect_safety_or_execution_rewards(
+        self,
+        sample_db: Path,
+        bare_or_untagged_sql: str,
+    ) -> None:
+        gold = "SELECT COUNT(*) FROM departments;"
+        assert extract_sql(bare_or_untagged_sql) is None
+        assert compute_safety_syntax_reward(bare_or_untagged_sql, sample_db) == 0.0
+        assert compute_execution_accuracy_reward(bare_or_untagged_sql, gold, sample_db) == 0.0
 
 
 class TestSQLiteSandboxingAndSafetyReward:

@@ -21,13 +21,12 @@ SYSTEM_PROMPT: str = (
     "Given a SQLite database schema (`CREATE TABLE` statements) and a natural-language question, "
     "reason step-by-step about the relevant tables, columns, joins, aggregations, and filters, "
     "then produce a single read-only SQLite `SELECT` query.\n\n"
-    "Respond strictly in the following XML format with no extra commentary outside the tags:\n"
-    "<think>\n"
-    "Step-by-step reasoning over the provided tables, columns, joins, and filters.\n"
-    "</think>\n"
-    "<sql>\n"
-    "SELECT ...;\n"
-    "</sql>"
+    "Output Format Rules:\n"
+    "1. Always wrap your schema reasoning in `<think>...</think>` tags.\n"
+    "2. Immediately follow `</think>` with `<sql>...</sql>` containing ONLY the executable SQLite `SELECT` query (no markdown fences).\n"
+    "3. Output nothing before `<think>`, between `</think>` and `<sql>`, or after `</sql>`.\n\n"
+    "Example:\n"
+    "<think>Filter singers where country = 'USA' and count matching rows.</think><sql>SELECT COUNT(*) FROM singers WHERE country = 'USA';</sql>"
 )
 
 _SPIDER_TYPE_MAP: Mapping[str, str] = {
@@ -210,8 +209,10 @@ def format_spider_example(
     """Convert a raw Spider 1.0 example dict into a GRPO-ready prompt record."""
     db_id = str(example.get("db_id", "")).strip() or None
     question = str(example.get("question", "")).strip()
+    raw_sql_field = example.get("sql")
+    sql_str_fallback = raw_sql_field if isinstance(raw_sql_field, str) else ""
     gold_sql = str(
-        example.get("gold_sql") or example.get("query") or example.get("sql") or ""
+        example.get("gold_sql") or example.get("query") or sql_str_fallback or ""
     ).strip()
 
     raw_schema = example.get("schema") or example.get("create_table_statements")

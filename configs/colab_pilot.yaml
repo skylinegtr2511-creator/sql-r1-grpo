@@ -26,6 +26,7 @@ data:
   use_synthetic_smoke_data: false
   max_prompt_tokens: 1024
   dataset_split: "train"
+  dataset_seed: 42
   sql_timeout_seconds: 2.0
   db_dir: "spider_data/database"
   spider_json_path: "spider_data/train_spider.json"
@@ -53,10 +54,10 @@ training:
   warmup_steps: 5
   weight_decay: 0.01
   lr_scheduler_type: "cosine"
-  beta: 0.04
-  temperature: 0.9
-  top_p: 0.95
-  top_k: 50
+  beta: 0.02
+  temperature: 1.0
+  top_p: 1.0
+  top_k: 0
   logging_steps: 5
   save_strategy: "steps"
   save_steps: 25

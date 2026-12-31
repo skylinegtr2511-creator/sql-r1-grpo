@@ -14,6 +14,9 @@ from typing import Any
 import sqlparse
 from sqlparse import tokens as T
 
+FORMAT_THINK_REWARD: float = 0.05
+FORMAT_SQL_REWARD: float = 0.05
+FORMAT_STRICT_BONUS: float = 0.10
 FORMAT_REWARD: float = 0.2
 SAFETY_SYNTAX_REWARD: float = 0.3
 EXECUTION_ACCURACY_REWARD: float = 1.0
@@ -53,7 +56,10 @@ _STRICT_COMPLETION_RE = re.compile(
     r"^\s*<think>(.*?)</think>\s*<sql>(.*?)</sql>\s*$",
     re.DOTALL,
 )
+_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 _SQL_BLOCK_RE = re.compile(r"<sql>(.*?)</sql>", re.DOTALL)
+_OPEN_SQL_TAG_RE = re.compile(r"<sql\s*>", re.IGNORECASE)
+_CLOSE_SQL_TAG_RE = re.compile(r"</sql\s*>", re.IGNORECASE)
 _ANY_TAG_RE = re.compile(r"</?(?:think|sql)\s*>", re.IGNORECASE)
 
 _ALLOWED_SQLITE_ACTIONS: frozenset[int] = frozenset(
@@ -122,13 +128,16 @@ def parse_strict_completion(
 
 
 def extract_sql(completion: str | Sequence[Mapping[str, Any]]) -> str | None:
-    """Extract non-empty SQL from a single `<sql>...</sql>` block in a completion."""
+    """Extract non-empty SQL strictly from a single `<sql>...</sql>` block (no bare-SQL fallback)."""
     strict_parsed = parse_strict_completion(completion)
     if strict_parsed is not None:
         return strict_parsed[1]
 
     text = extract_completion_text(completion)
     if not text:
+        return None
+
+    if len(_OPEN_SQL_TAG_RE.findall(text)) != 1 or len(_CLOSE_SQL_TAG_RE.findall(text)) != 1:
         return None
 
     matches = _SQL_BLOCK_RE.findall(text)
@@ -332,9 +341,29 @@ def compare_result_sets(
     return Counter(norm_pred) == Counter(norm_gold)
 
 
+def _has_non_empty_tag_block(text: str, block_re: re.Pattern[str]) -> bool:
+    """Return True if `text` contains at least one clean, non-empty tag body without nested tags."""
+    return any(
+        not _ANY_TAG_RE.search(body) and bool(body.strip())
+        for body in block_re.findall(text)
+    )
+
+
 def compute_format_reward(completion: str | Sequence[Mapping[str, Any]]) -> float:
-    """Return +0.2 if `completion` strictly matches `<think>...</think><sql>...</sql>`, else 0.0."""
-    return FORMAT_REWARD if parse_strict_completion(completion) is not None else 0.0
+    """Compute graduated format reward up to +0.20 (+0.05 `<think>`, +0.05 `<sql>`, +0.10 strict contract)."""
+    if parse_strict_completion(completion) is not None:
+        return FORMAT_REWARD
+
+    text = extract_completion_text(completion)
+    if not text:
+        return 0.0
+
+    score = 0.0
+    if _has_non_empty_tag_block(text, _THINK_BLOCK_RE):
+        score += FORMAT_THINK_REWARD
+    if _has_non_empty_tag_block(text, _SQL_BLOCK_RE):
+        score += FORMAT_SQL_REWARD
+    return round(score, 4)
 
 
 def compute_safety_syntax_reward(

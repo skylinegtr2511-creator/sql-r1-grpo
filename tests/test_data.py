@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.data import (
+    SYSTEM_PROMPT,
     build_schema_from_tables_entry,
     extract_schema_from_sqlite,
     format_spider_example,
@@ -19,6 +20,7 @@ from src.data import (
     pull_dataset_from_hub,
     push_dataset_to_hub,
 )
+from src.rewards import FORMAT_REWARD, compute_format_reward, parse_strict_completion
 
 
 def test_build_and_load_schemas_from_tables_json(tmp_path: Path) -> None:
@@ -83,6 +85,29 @@ def test_extract_schema_and_format_spider_example(tmp_path: Path) -> None:
     )
     assert isinstance(plain_prompt, str)
     assert "<think>" in plain_prompt and "<sql>" in plain_prompt
+
+    # System prompt must include a concrete 1-line <think>...</think><sql>SELECT ...</sql> example
+    # that itself passes strict format parsing (0.20 format reward).
+    example_lines = [
+        line.strip()
+        for line in SYSTEM_PROMPT.splitlines()
+        if line.strip().startswith("<think>") and line.strip().endswith("</sql>")
+    ]
+    assert len(example_lines) == 1
+    assert parse_strict_completion(example_lines[0]) is not None
+    assert compute_format_reward(example_lines[0]) == pytest.approx(FORMAT_REWARD)
+
+    # Nested Spider `sql` AST dicts must never be stringified into `gold_sql`
+    ast_record = format_spider_example(
+        {
+            "db_id": "shop",
+            "question": "List all item prices.",
+            "query": "SELECT price FROM items;",
+            "sql": {"select": [False, [[0, [0, [0, 2, False], None]]]], "from": {}},
+        },
+        schemas_by_db={"shop": extracted},
+    )
+    assert ast_record["gold_sql"] == "SELECT price FROM items;"
 
 
 def test_hf_env_and_push_pull_helpers(
